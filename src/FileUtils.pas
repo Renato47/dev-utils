@@ -3,57 +3,69 @@ unit FileUtils;
 interface
 
 uses
-  System.Classes, Winapi.Windows;
+  System.Classes,
+  Winapi.Windows;
 
-function ShowFile(aFilePath: string): Boolean;
+function showFile(aFilePath: string): boolean;
 
-function CopyFileHandle(aOrigem, aDestino: string): Boolean;
+function copyFileHandle(aOrigem, aDestino: string): boolean;
 
-function DownloadFile(SourceFile, DestFile: string): Boolean;
+function downloadFile(SourceFile, DestFile: string): boolean;
 
-function ExecuteFileAndWait(aFilePath: string; aParams: string = ''; aShowWindow: Word = SW_SHOW): Boolean;
-function ExecuteFile(aFilePath: string; aParams: string = ''): Boolean;
+function executeFileAndWait(aFilePath: string; aParams: string = ''; aShowWindow: word = SW_SHOW): boolean;
+function executeFile(aFilePath: string; aParams: string = ''): boolean;
 
-function ListFiles(aPath, aFileFilter: string; bIsExtractFileName: Boolean = True): TStringList;
-function SelectFile(aFilter: string = ''; aDefaultPath: string = ''): string;
+function listFiles(aPath, aFileFilter: string; bIsExtractFileName: boolean = true): TStringList;
+function selectFile(aFilter: string = ''; aDefaultPath: string = ''): string;
+
+function selectFileToSave(
+  const title, filter: string;
+  const defaultExt: string = '';
+  const initialFileName: string = '';
+  const initialDir: string = ''): string;
 
 implementation
 
 uses
-  Winapi.ShellAPI, Winapi.UrlMon, System.SysUtils, System.IOUtils, System.Types, Vcl.Dialogs;
+  Winapi.ShellAPI,
+  Winapi.UrlMon,
+  System.SysUtils,
+  System.IOUtils,
+  System.Types,
+  Vcl.Dialogs;
 
-function ShowFile(aFilePath: string): Boolean;
+function showFile(aFilePath: string): boolean;
 begin
-  Result := FileExists(aFilePath);
+  result := fileExists(aFilePath);
 
-  if Result then
-    ShellExecute(MainInstance, 'open', PChar('explorer.exe'), PChar('/n, /select,' + aFilePath), nil, SW_SHOWMAXIMIZED);
+  if result then
+    shellExecute(mainInstance, 'open', PChar('explorer.exe'), PChar('/n, /select,' + aFilePath), nil, SW_SHOWMAXIMIZED);
 end;
 
-function CopyFileHandle(aOrigem, aDestino: string): Boolean;
+function copyFileHandle(aOrigem, aDestino: string): boolean;
 begin
-  if UpperCase(aOrigem).Equals(UpperCase(aDestino)) then
-    Exit(True);
+  if upperCase(aOrigem).equals(upperCase(aDestino)) then
+    exit(true);
 
-  if not System.SysUtils.FileExists(aOrigem) then
-    Exit(False);
+  if not System.SysUtils.fileExists(aOrigem) then
+    exit(false);
 
-  if not System.SysUtils.DirectoryExists(ExtractFilePath(aDestino)) then
-    System.SysUtils.ForceDirectories(ExtractFilePath(aDestino));
+  if not System.SysUtils.directoryExists(extractFilePath(aDestino)) then
+    System.SysUtils.forceDirectories(extractFilePath(aDestino));
 
-  Result := CopyFile(StringToOleStr(aOrigem), StringToOleStr(aDestino), False);
+  result := copyFile(stringToOleStr(aOrigem), stringToOleStr(aDestino), false);
 end;
 
-function DownloadFile(SourceFile, DestFile: string): Boolean;
+function downloadFile(SourceFile, DestFile: string): boolean;
 begin
   try
-    Result := UrlDownloadToFile(nil, PChar(SourceFile), PChar(DestFile), 0, nil) = 0;
+    result := urlDownloadToFile(nil, PChar(SourceFile), PChar(DestFile), 0, nil) = 0;
   except
-    Result := False;
+    result := false;
   end;
 end;
 
-function ExecuteFileAndWait(aFilePath: string; aParams: string = ''; aShowWindow: Word = SW_SHOW): Boolean;
+function executeFileAndWait(aFilePath: string; aParams: string = ''; aShowWindow: word = SW_SHOW): boolean;
 var
   sCmdLine: string;
   siInfo: TStartupInfo;
@@ -61,70 +73,110 @@ var
 begin
   sCmdLine := '"' + aFilePath + '" ' + aParams;
 
-  FillChar(siInfo, SizeOf(siInfo), #0);
+  fillChar(siInfo, sizeOf(siInfo), #0);
 
-  siInfo.cb := SizeOf(siInfo);
+  siInfo.cb := sizeOf(siInfo);
   siInfo.dwFlags := STARTF_USESHOWWINDOW;
   siInfo.wShowWindow := aShowWindow;
 
-  Result := CreateProcess(nil, PChar(sCmdLine), nil, nil, False, CREATE_NEW_CONSOLE or NORMAL_PRIORITY_CLASS, nil, nil, siInfo, piProcessInfo);
+  result := createProcess(
+    nil,
+    PChar(sCmdLine),
+    nil,
+    nil,
+    false,
+    CREATE_NEW_CONSOLE or NORMAL_PRIORITY_CLASS,
+    nil,
+    nil,
+    siInfo,
+    piProcessInfo);
 
-  if not Result then
-    raise Exception.Create('Erro ao executar aplicativo ' + aFilePath + sLineBreak + SysErrorMessage(GetLastError));
+  if not result then
+    raise Exception.Create('Erro ao executar aplicativo ' + aFilePath + sLineBreak + sysErrorMessage(getLastError));
 
-  WaitForSingleObject(piProcessInfo.hProcess, INFINITE);
+  waitForSingleObject(piProcessInfo.hProcess, INFINITE);
 
-  CloseHandle(piProcessInfo.hProcess);
-  CloseHandle(piProcessInfo.hThread);
+  closeHandle(piProcessInfo.hProcess);
+  closeHandle(piProcessInfo.hThread);
 end;
 
-function ExecuteFile(aFilePath: string; aParams: string = ''): Boolean;
+function executeFile(aFilePath: string; aParams: string = ''): boolean;
 begin
-  Result := False;
+  result := false;
 
-  if not FileExists(aFilePath) then
-    Exit;
+  if not fileExists(aFilePath) then
+    exit;
 
-  Result := not(ShellExecute(MainInstance, 'Open', PChar(aFilePath), PChar(aParams), PChar(ExtractFilePath(aFilePath)), SW_SHOW) < 31);
+  result := not
+    (shellExecute(mainInstance,
+      'Open',
+      PChar(aFilePath),
+      PChar(aParams),
+      PChar(extractFilePath(aFilePath)),
+      SW_SHOW)
+      < 31);
 end;
 
-function ListFiles(aPath, aFileFilter: string; bIsExtractFileName: Boolean = True): TStringList;
+function listFiles(aPath, aFileFilter: string; bIsExtractFileName: boolean = true): TStringList;
 var
-  FilesArray: TStringDynArray;
-  nCount: Integer;
+  filesArray: TStringDynArray;
+  nCount: integer;
 begin
-  Result := TStringList.Create;
+  result := TStringList.Create;
 
-  if not System.SysUtils.DirectoryExists(aPath) then
-    Exit;
+  if not System.SysUtils.directoryExists(aPath) then
+    exit;
 
-  if not aFileFilter.IsEmpty then
-    FilesArray := System.IOUtils.TDirectory.GetFiles(aPath, aFileFilter)
+  if not aFileFilter.isEmpty then
+    filesArray := System.IOUtils.TDirectory.getFiles(aPath, aFileFilter)
   else
-    FilesArray := System.IOUtils.TDirectory.GetFiles(aPath);
+    filesArray := System.IOUtils.TDirectory.getFiles(aPath);
 
-  for nCount := 0 to high(FilesArray) do
+  for nCount := 0 to high(filesArray) do
     if bIsExtractFileName then
-      Result.Add(ExtractFileName(FilesArray[nCount]))
+      result.add(extractFileName(filesArray[nCount]))
     else
-      Result.Add(FilesArray[nCount]);
+      result.add(filesArray[nCount]);
 end;
 
-function SelectFile(aFilter: string = ''; aDefaultPath: string = ''): string;
+function selectFile(aFilter: string = ''; aDefaultPath: string = ''): string;
 var
-  OpenD: TOpenDialog;
+  openD: TOpenDialog;
 begin
-  Result := '';
+  result := '';
 
-  OpenD := TOpenDialog.Create(nil);
-  OpenD.InitialDir := ExtractFilePath(aDefaultPath);
-  OpenD.Filter := aFilter;
+  openD := TOpenDialog.Create(nil);
+  openD.initialDir := extractFilePath(aDefaultPath);
+  openD.filter := aFilter;
 
-  if OpenD.Execute then
-    if FileExists(OpenD.FileName) then
-      Result := OpenD.FileName;
+  if openD.execute then
+    if fileExists(openD.fileName) then
+      result := openD.fileName;
 
-  OpenD.Free;
+  openD.free;
+end;
+
+function selectFileToSave(const title, filter, defaultExt, initialFileName, initialDir: string): string;
+var
+  dialogo: TSaveDialog;
+begin
+  dialogo := TSaveDialog.Create(nil);
+  try
+    dialogo.title := title;
+    dialogo.filter := filter;
+    dialogo.defaultExt := defaultExt;
+    dialogo.fileName := initialFileName;
+    dialogo.initialDir := initialDir;
+
+    dialogo.options := [ofOverwritePrompt, ofPathMustExist, ofEnableSizing];
+
+    if not dialogo.execute then
+      exit('');
+
+    result := expandFileName(dialogo.fileName);
+  finally
+    dialogo.free;
+  end;
 end;
 
 end.
