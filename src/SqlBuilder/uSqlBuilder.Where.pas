@@ -78,6 +78,8 @@ type
     function orExists(select: ISqlSelect): ISqlWhere;
     function orNotExists(select: ISqlSelect): ISqlWhere;
 
+    function isDistinctFrom(value: variant): ISqlWhere;
+
     //Date/time literal ['TODAY', 'NOW', '25.12.2016 15:30:35']
     function date(value: TDate): ISqlWhere;
     function time(value: TTime): ISqlWhere;
@@ -415,6 +417,16 @@ begin
     exit;
 
   addCondition(fColumn + ' >= ' + TSqlValue.valueToSql(value));
+end;
+
+function TSqlWhere.isDistinctFrom(value: variant): ISqlWhere;
+begin
+  result := self;
+
+  if fColumn.isEmpty then
+    exit;
+
+  addCondition(fColumn + ' IS DISTINCT FROM ' + TSqlValue.valueToSql(value));
 end;
 
 function TSqlWhere.isEmpty: boolean;

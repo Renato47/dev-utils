@@ -120,6 +120,8 @@ type
     function orExists(select: ISqlSelect): ISqlWhere;
     function orNotExists(select: ISqlSelect): ISqlWhere;
 
+    function isDistinctFrom(value: variant): ISqlWhere;
+
     //Date/time literal ['TODAY', 'NOW', '25.12.2016 15:30:35']
     function date(value: TDate): ISqlWhere;
     function time(value: TTime): ISqlWhere;

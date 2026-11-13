@@ -225,9 +225,15 @@ begin
   compareSql(boolToStr(true), boolToStr(SQL.where.isEmpty));
   compareSql(boolToStr(false), boolToStr(SQL.where.column('ID').equal(1).isEmpty));
 
-  sqlCompare := 'CREATED_AT < ' + formatDateTime('yyyy"-"mm"-"dd hh":"nn":"ss', now).quotedString + '::timestamp';;
+  sqlCompare := 'CREATED_AT < ' + formatDateTime('yyyy"-"mm"-"dd hh":"nn":"ss', now).quotedString + '::timestamp';
   sqlBuilder := SQL.where
     .column('CREATED_AT').less.timestampWithoutZone(now)
+    .toStr;
+  compareSql(sqlCompare, sqlBuilder);
+
+  sqlCompare := 'DESCRIPTION IS DISTINCT FROM ''NOME''';
+  sqlBuilder := SQL.where
+    .column('DESCRIPTION').isDistinctFrom('NOME')
     .toStr;
   compareSql(sqlCompare, sqlBuilder);
 end;
