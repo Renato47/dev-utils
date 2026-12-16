@@ -86,8 +86,12 @@ type
   end;
 
   IHttpClient = interface
-    function addHeader(key, value: string): IHttpClient;
-    function addCommonHeader(key, value: string): IHttpClient;
+    function setHeader(const key, value: string): IHttpClient;
+    function removeHeader(const key: string): IHttpClient;
+
+    function setCommonHeader(const key, value: string): IHttpClient;
+    function removeCommonHeader(const key: string): IHttpClient;
+    function clearCommonHeaders: IHttpClient;
 
     function basicAuthentication(username, password: string): IHttpClient;
 
@@ -107,25 +111,46 @@ type
   end;
 
   THttpRequest = class(TInterfacedObject, IHttpClient)
+  private type
+    TRequestKind = (rkGet, rkDelete, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson, rkPutForm, rkPatch);
   private
     fRequest: THttpClient;
 
     fCommonHeaders: System.Net.URLClient.TNameValueArray;
     fHeaders: System.Net.URLClient.TNameValueArray;
 
-    procedure joinHeaders;
+    function executeRequest(
+      kind: TRequestKind;
+      const url: string;
+      const rawText: string = '';
+      const queryParams: IQueryParams = nil;
+      const formData: IFormData = nil;
+      const pairs: TArray<TKeyValuePair> = nil
+      ): IHttpResponse;
+
+    function buildHeaders(kind: TRequestKind): TNameValueArray;
     procedure clearHeaders;
 
-    function generateRequestInfo(method, url, contentAsString: string; queryParams: IQueryParams;
-      formData: IFormData = nil): string;
+    function generateRequestInfo(
+      const method: string;
+      const url: string;
+      const contentAsString: string;
+      const headers: TNameValueArray;
+      queryParams: IQueryParams;
+      formData: IFormData = nil
+      ): string;
   public
     constructor Create;
     destructor Destroy; override;
 
     class function New: IHttpClient;
 
-    function addHeader(key, value: string): IHttpClient;
-    function addCommonHeader(key, value: string): IHttpClient;
+    function setHeader(const key, value: string): IHttpClient;
+    function removeHeader(const key: string): IHttpClient;
+
+    function setCommonHeader(const key, value: string): IHttpClient;
+    function removeCommonHeader(const key: string): IHttpClient;
+    function clearCommonHeaders: IHttpClient;
 
     function basicAuthentication(username, password: string): IHttpClient;
 
@@ -149,25 +174,79 @@ implementation
 uses
   System.SysUtils, System.Classes, System.NetEncoding, System.TypInfo;
 
-function THttpRequest.addCommonHeader(key, value: string): IHttpClient;
+function headerIndex(const headers: TNameValueArray; const key: string): integer;
+var
+  n: integer;
 begin
-  result := self;
+  for n := 0 to high(headers) do
+    if sameText(headers[n].name, key) then
+      exit(n);
 
-  setLength(fCommonHeaders, length(fCommonHeaders) + 1);
-  fCommonHeaders[high(fCommonHeaders)] := TNameValuePair.Create(key, value);
+  result := -1;
 end;
 
-function THttpRequest.addHeader(key, value: string): IHttpClient;
+procedure putHeader(var headers: TNameValueArray; const key, value: string);
+var
+  index: integer;
 begin
-  result := self;
+  index := headerIndex(headers, key);
 
-  setLength(fHeaders, length(fHeaders) + 1);
-  fHeaders[high(fHeaders)] := TNameValuePair.Create(key, value);
+  if index < 0 then begin
+    index := length(headers);
+    setLength(headers, index + 1);
+  end;
+
+  headers[index] := TNameValuePair.Create(key, value);
+end;
+
+procedure dropHeader(var headers: TNameValueArray; const key: string);
+var
+  index, n: integer;
+begin
+  index := headerIndex(headers, key);
+
+  if index < 0 then
+    exit;
+
+  for n := index to high(headers) - 1 do
+    headers[n] := headers[n + 1];
+
+  setLength(headers, length(headers) - 1);
+end;
+
+function THttpRequest.setHeader(const key, value: string): IHttpClient;
+begin
+  putHeader(fHeaders, key, value);
+  result := self;
+end;
+
+function THttpRequest.setCommonHeader(const key, value: string): IHttpClient;
+begin
+  putHeader(fCommonHeaders, key, value);
+  result := self;
+end;
+
+function THttpRequest.removeHeader(const key: string): IHttpClient;
+begin
+  dropHeader(fHeaders, key);
+  result := self;
+end;
+
+function THttpRequest.removeCommonHeader(const key: string): IHttpClient;
+begin
+  dropHeader(fCommonHeaders, key);
+  result := self;
+end;
+
+function THttpRequest.clearCommonHeaders: IHttpClient;
+begin
+  fCommonHeaders := nil;
+  result := self;
 end;
 
 function THttpRequest.basicAuthentication(username, password: string): IHttpClient;
 begin
-  result := self.addHeader('Authorization', 'Basic ' + TNetEncoding.Base64.encode(username + ':' + password));
+  result := self.setHeader('Authorization', 'Basic ' + TNetEncoding.Base64.encode(username + ':' + password));
 end;
 
 procedure THttpRequest.clearHeaders;
@@ -175,15 +254,23 @@ begin
   setLength(fHeaders, 0);
 end;
 
-procedure THttpRequest.joinHeaders;
+function THttpRequest.buildHeaders(kind: TRequestKind): TNameValueArray;
 var
-  nCommon, iCount: integer;
+  pair: TNameValuePair;
 begin
-  iCount := length(fHeaders);
-  setLength(fHeaders, iCount + length(fCommonHeaders));
+  result := copy(fCommonHeaders, 0, length(fCommonHeaders));
 
-  for nCommon := 0 to high(fCommonHeaders) do
-    fHeaders[iCount + nCommon] := fCommonHeaders[nCommon];
+  for pair in fHeaders do
+    putHeader(result, pair.name, pair.value);
+
+  if kind = rkPostMultipart then
+    dropHeader(result, 'Content-Type')
+  else if headerIndex(result, 'Content-Type') < 0 then
+    case kind of
+      rkPostJson, rkPutJson, rkPatch: putHeader(result, 'Content-Type', 'application/json');
+
+      rkPostForm, rkPutForm: putHeader(result, 'Content-Type', 'application/x-www-form-urlencoded');
+    end;
 end;
 
 constructor THttpRequest.Create;
@@ -191,23 +278,6 @@ begin
   fRequest := THttpClient.Create;
 
   fRequest.AcceptCharSet := 'utf-8';
-  fRequest.AcceptEncoding := 'utf-8';
-end;
-
-function THttpRequest.delete(url: string): IHttpResponse;
-begin
-  joinHeaders;
-
-  try
-    result := THttpResponse.Create(
-      fRequest.delete(url, nil, fHeaders),
-      generateRequestInfo('DELETE', url, '', nil));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  clearHeaders;
 end;
 
 destructor THttpRequest.Destroy;
@@ -217,8 +287,14 @@ begin
   inherited;
 end;
 
-function THttpRequest.generateRequestInfo(method, url, contentAsString: string; queryParams: IQueryParams;
-  formData: IFormData = nil): string;
+function THttpRequest.generateRequestInfo(
+  const method: string;
+  const url: string;
+  const contentAsString: string;
+  const headers: TNameValueArray;
+  queryParams: IQueryParams;
+  formData: IFormData = nil
+  ): string;
 var
   rURI: TURI;
   pair: TNameValuePair;
@@ -232,17 +308,15 @@ begin
   if rURI.port <> 80 then
     result := result + ':' + rURI.port.toString;
 
-  for pair in fHeaders do
+  for pair in headers do
     result := result + sLineBreak + pair.name + ': ' + pair.value;
 
-  result := result + sLineBreak + 'Content-Type: ';
-
   if queryParams <> nil then begin
-    result := result + sLineBreak +
-      'Query Params: ' + queryParams.getContent;
+    result := result + sLineBreak + 'Query Params: ' + contentAsString;
   end
   else if formData <> nil then begin
-    result := result + formData.getMultipartObj.MimeTypeHeader + sLineBreak + sLineBreak;
+    result := result
+      + sLineBreak + 'Content-Type: ' + formData.getMultipartObj.MimeTypeHeader + sLineBreak + sLineBreak;
 
     if length(formData.fields) > 0 then
       result := result + '--' + formData.getMultipartObj.MimeTypeHeader.replace('multipart/form-data; boundary=', '');
@@ -262,30 +336,10 @@ begin
       result := result + sLineBreak
         + '--' + formData.getMultipartObj.MimeTypeHeader.replace('multipart/form-data; boundary=', '');
     end;
-  end
-  else if not fRequest.ContentType.isEmpty then
-    result := result + fRequest.ContentType
-  else
-    result := result + 'none';
+  end;
 
   if not contentAsString.isEmpty then
     result := result + sLineBreak + sLineBreak + '(uncoded)' + sLineBreak + contentAsString;
-end;
-
-function THttpRequest.get(url: string): IHttpResponse;
-begin
-  joinHeaders;
-
-  try
-    result := THttpResponse.Create(
-      fRequest.get(url, nil, fHeaders),
-      generateRequestInfo('GET', url, '', nil));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  clearHeaders;
 end;
 
 class function THttpRequest.New: IHttpClient;
@@ -293,159 +347,133 @@ begin
   result := THttpRequest.Create;
 end;
 
-function THttpRequest.patch(url, rawText: string): IHttpResponse;
+function formContent(const pairs: TArray<TKeyValuePair>): string;
 var
-  sStreamSend: TStringStream;
+  rPair: TKeyValuePair;
 begin
-  fRequest.ContentType := 'application/json';
+  result := '';
 
-  joinHeaders;
+  for rPair in pairs do begin
+    if not result.isEmpty then
+      result := result + '&';
 
-  sStreamSend := TStringStream.Create(rawText, TEncoding.UTF8);
+    result := result + rPair.key + '=' + rPair.value;
+  end;
+end;
+
+function THttpRequest.executeRequest(
+  kind: TRequestKind;
+  const url: string;
+  const rawText: string;
+  const queryParams: IQueryParams;
+  const formData: IFormData;
+  const pairs: TArray<TKeyValuePair>
+  ): IHttpResponse;
+const
+  methods: array [TRequestKind] of string = ('GET', 'DELETE', 'POST', 'POST', 'POST', 'PUT', 'PUT', 'PATCH');
+var
+  headers: TNameValueArray;
+  stream: TStringStream;
+  response: System.Net.HttpClient.IHttpResponse;
+  content, info: string;
+begin
+  stream := nil;
 
   try
-    result := THttpResponse.Create(
-      fRequest.patch(url, sStreamSend, nil, fHeaders),
-      generateRequestInfo('PATCH', url, sStreamSend.dataString, nil));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
+    headers := buildHeaders(kind);
+
+    case kind of
+      rkPostForm: content := queryParams.getContent;
+
+      rkPutForm: content := formContent(pairs);
+
+      else content := rawText;
+    end;
+
+    if kind in [rkPostJson, rkPostForm, rkPutJson, rkPutForm, rkPatch] then
+      stream := TStringStream.Create(content, TEncoding.UTF8);
+
+    try
+      case kind of
+        rkGet: response := fRequest.get(url, nil, headers);
+
+        rkDelete: response := fRequest.delete(url, nil, headers);
+
+        rkPostJson, rkPostForm: response := fRequest.post(url, stream, nil, headers);
+
+        rkPostMultipart: response := fRequest.post(url, formData.getMultipartObj, nil, headers);
+
+        rkPutJson, rkPutForm: response := fRequest.put(url, stream, nil, headers);
+
+        rkPatch: response := fRequest.patch(url, stream, nil, headers);
+      end;
+    except
+      on err: Exception do
+        exit(THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message));
+    end;
+
+    try
+      info := generateRequestInfo(methods[kind], url, content, headers, queryParams, formData);
+    except
+      on err: Exception do
+        info := methods[kind] + ' - diagnostico indisponivel (' + err.className + ')';
+    end;
+
+    result := THttpResponse.Create(response, info);
+  finally
+    clearHeaders;
+    stream.free;
   end;
+end;
 
-  sStreamSend.free;
+function THttpRequest.get(url: string): IHttpResponse;
+begin
+  result := executeRequest(rkGet, url);
+end;
 
-  clearHeaders;
+function THttpRequest.delete(url: string): IHttpResponse;
+begin
+  result := executeRequest(rkDelete, url);
+end;
+
+function THttpRequest.patch(url, rawText: string): IHttpResponse;
+begin
+  result := executeRequest(rkPatch, url, rawText);
 end;
 
 function THttpRequest.post(url: string; queryParams: IQueryParams): IHttpResponse;
-var
-  sStreamSend: TStringStream;
 begin
-  joinHeaders;
+  result := executeRequest(rkPostForm, url, '', queryParams);
+end;
 
-  sStreamSend := TStringStream.Create(queryParams.getContent, TEncoding.UTF8);
+function THttpRequest.post(url: string; formData: IFormData): IHttpResponse;
+begin
+  result := executeRequest(rkPostMultipart, url, '', nil, formData);
+end;
 
-  fRequest.ContentType := 'application/x-www-form-urlencoded';
-
-  try
-    result := THttpResponse.Create(
-      fRequest.post(url, sStreamSend, nil, fHeaders),
-      generateRequestInfo('POST', url, sStreamSend.dataString, queryParams));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  sStreamSend.free;
-
-  clearHeaders;
+function THttpRequest.post(url, rawText: string): IHttpResponse;
+begin
+  result := executeRequest(rkPostJson, url, rawText);
 end;
 
 function THttpRequest.put(url, key, value: string): IHttpResponse;
 var
-  sStreamSend: TStringStream;
+  pairs: TArray<TKeyValuePair>;
 begin
-  joinHeaders;
-
-  sStreamSend := TStringStream.Create(key + '=' + value, TEncoding.UTF8);
-
-  fRequest.ContentType := 'application/x-www-form-urlencoded';
-
-  try
-    result := THttpResponse.Create(
-      fRequest.put(url, sStreamSend, nil, fHeaders),
-      generateRequestInfo('PUT', url, sStreamSend.dataString, nil));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  sStreamSend.free;
-
-  clearHeaders;
+  setLength(pairs, 1);
+  pairs[0].key := key;
+  pairs[0].value := value;
+  result := put(url, pairs);
 end;
 
 function THttpRequest.put(url: string; keyValuePairs: TArray<TKeyValuePair>): IHttpResponse;
-var
-  sStreamSend: TStringStream;
-  rPair: TKeyValuePair;
-  sContent: string;
 begin
-  joinHeaders;
-
-  sContent := '';
-
-  for rPair in keyValuePairs do begin
-    if not sContent.isEmpty then
-      sContent := sContent + '&';
-
-    sContent := sContent + rPair.key + '=' + rPair.value;
-  end;
-
-  sStreamSend := TStringStream.Create(sContent, TEncoding.UTF8);
-
-  fRequest.ContentType := 'application/x-www-form-urlencoded';
-
-  try
-    result := THttpResponse.Create(
-      fRequest.put(url, sStreamSend, nil, fHeaders),
-      generateRequestInfo('PUT', url, sStreamSend.dataString, nil));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  sStreamSend.free;
-
-  clearHeaders;
-end;
-
-function THttpRequest.post(url, rawText: string): IHttpResponse;
-var
-  sStreamSend: TStringStream;
-begin
-  fRequest.ContentType := 'application/json';
-
-  joinHeaders;
-
-  sStreamSend := TStringStream.Create(rawText, TEncoding.UTF8);
-
-  try
-    result := THttpResponse.Create(
-      fRequest.post(url, sStreamSend, nil, fHeaders),
-      generateRequestInfo('POST', url, sStreamSend.dataString, nil));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  sStreamSend.free;
-
-  clearHeaders;
+  result := executeRequest(rkPutForm, url, '', nil, nil, keyValuePairs);
 end;
 
 function THttpRequest.put(url, rawText: string): IHttpResponse;
-var
-  sStreamSend: TStringStream;
 begin
-  fRequest.ContentType := 'application/json';
-
-  joinHeaders;
-
-  sStreamSend := TStringStream.Create(rawText, TEncoding.UTF8);
-
-  try
-    result := THttpResponse.Create(
-      fRequest.put(url, sStreamSend, nil, fHeaders),
-      generateRequestInfo('PUT', url, sStreamSend.dataString, nil));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  sStreamSend.free;
-
-  clearHeaders;
+  result := executeRequest(rkPutJson, url, rawText);
 end;
 
 constructor THttpResponse.Create(response: System.Net.HttpClient.IHttpResponse; info: string);
@@ -493,24 +521,6 @@ end;
 function THttpResponse.success: boolean;
 begin
   result := (statusCode >= 200) and (statusCode < 300);
-end;
-
-function THttpRequest.post(url: string; formData: IFormData): IHttpResponse;
-begin
-  joinHeaders;
-
-  fRequest.ContentType := ''; //limpar ContentType para usar header do formdata
-
-  try
-    result := THttpResponse.Create(
-      fRequest.post(url, formData.getMultipartObj, nil, fHeaders),
-      generateRequestInfo('POST', url, '', nil, formData));
-  except
-    on err: Exception do
-      result := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message);
-  end;
-
-  clearHeaders;
 end;
 
 function TFormData.addField(const fieldName, value: string): IFormData;
@@ -575,17 +585,8 @@ begin
 end;
 
 function TQueryParams.getContent: string;
-var
-  rPair: TKeyValuePair;
 begin
-  result := '';
-
-  for rPair in fKeyValuePairs do begin
-    if not result.isEmpty then
-      result := result + '&';
-
-    result := result + rPair.key + '=' + rPair.value;
-  end;
+  result := formContent(fKeyValuePairs);
 end;
 
 class function TQueryParams.New: IQueryParams;
