@@ -87,6 +87,13 @@ begin
   res.customHeaders.values['X-Key'] := req.rawHeaders.values['X-Key'];
   res.customHeaders.values['X-Type'] := req.rawHeaders.values['Content-Type'];
 
+  if req.document = '/bad-status' then begin
+    res.responseNo := 699;
+    res.responseText := 'Invalid';
+    res.contentText := 'invalid';
+    exit;
+  end;
+
   if req.document = '/drop' then begin
     context.connection.disconnect;
     exit;
@@ -753,10 +760,35 @@ begin
   first.request.headers[0].value := 'changed';
   check(reply.requestDetails.headerValue('X-Key') = 'sample', 'copia independente da requisicao');
 
+  reply := client.get('bad-status');
+  verifyPair(hmTransportError);
+  check((reply.errorType = heInvalidResponse) and not reply.hasResponse
+    and (last.response.errorType = heInvalidResponse), 'codigo HTTP fora do intervalo');
+
   reply := client.get('drop');
   verifyPair(hmTransportError);
   check(reply.hasError and not reply.hasResponse and (reply.statusCode = 0), 'queda de conexao');
-  check(last.response.hasError and (last.response.errorType = reply.errorType), 'evento de falha');
+  check(last.response.hasError and (last.response.errorType = reply.errorType)
+    and (last.response.errorCode = reply.errorCode) and (last.response.errorMessage = reply.errorMessage)
+    and (last.response.finishedAt > 0) and (last.localExceptionClass = ''), 'evento de falha');
+
+  reply := client.setHeader('X-Target', url + '/plain').get('permanent');
+  if reply.hasError then begin
+    verifyPair(hmTransportError);
+    check((reply.errorType = heReplayBlocked) and (reply.errorCode = 0)
+      and (last.response.errorType = heReplayBlocked), 'bloqueio de reenvio sem erro de rede');
+  end
+  else begin
+    verifyPair(hmCompleted);
+    check(reply.statusCode = 308, 'resposta 308 sem reenvio');
+  end;
+
+  reply := client.handleRedirects(true).setHeader('X-Target', url + '/plain').get('chain');
+  verifyPair(hmCompleted);
+  check(reply.success and (first.request.redirectCount = 0) and (last.request.redirectCount = 2)
+    and (reply.requestDetails.redirectCount = 2) and (last.request.url = url + '/plain'),
+    'um par de eventos para a cadeia de redirects');
+  client.handleRedirects(false);
   reply := client.get('plain');
   verifyPair(hmCompleted);
   check(reply.success and last.response.success, 'recuperacao apos falha');
@@ -774,7 +806,25 @@ begin
       on EStreamError do;
     end;
     verifyPair(hmException);
-    check(last.response.exceptionClass = 'EStreamError', 'classe da excecao');
+    check((last.response.exceptionClass = 'EStreamError') and (last.localExceptionClass = 'EStreamError')
+      and (last.localErrorMessage <> '') and not last.localErrorMessage.contains('intencional'),
+      'classe e mensagem segura da excecao');
+    check(last.response.hasResponse and (last.response.statusCode = 200)
+      and last.response.hasError and not last.response.success, 'resposta preservada na falha de limpeza');
+
+    broken.failRestore := false;
+    broken.position := 13;
+    broken.failRestore := true;
+    try
+      client.postStream('drop', broken);
+      check(false, 'falha de limpeza deveria ser propagada');
+    except
+      on EStreamError do;
+    end;
+    verifyPair(hmException);
+    check((last.localExceptionClass = 'EStreamError') and not last.response.hasResponse
+      and last.response.hasError and (last.response.exceptionClass <> 'EStreamError')
+      and (last.response.errorMessage <> ''), 'falhas de transporte e limpeza simultaneas');
   finally
     broken.free;
   end;

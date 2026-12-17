@@ -45,6 +45,7 @@ const
   heInvalidResponse = netHttpTypes.heInvalidResponse;
   heTls = netHttpTypes.heTls;
   heUnknown = netHttpTypes.heUnknown;
+  heReplayBlocked = netHttpTypes.heReplayBlocked;
 
   hmStarted = netHttpTypes.hmStarted;
   hmCompleted = netHttpTypes.hmCompleted;
@@ -414,6 +415,7 @@ function THttpRequest.executeRequest(const options: TRequestOptions): IHttpRespo
 var
   request: TPreparedRequest;
   monitor: THttpMonitorContext;
+  reply: IHttpResponse;
   timer: TStopwatch;
   finishedAt: TDateTime;
 begin
@@ -426,7 +428,7 @@ begin
       request.details.startedAt := now;
       fMonitor.notifyStarted(monitor, request.details);
       timer := TStopwatch.StartNew;
-      result := fTransport.execute(request.url, request.headers, request.body, request.details, timer, finishedAt);
+      reply := fTransport.execute(request.url, request.headers, request.body, request.details, timer, finishedAt);
     finally
       finishRequest(request);
     end;
@@ -434,12 +436,14 @@ begin
     on err: Exception do begin
       if monitor.started then begin
         request.details.durationMs := timer.elapsedMilliseconds;
-        fMonitor.notifyException(monitor, request.details, err);
+        fMonitor.notifyException(monitor, request.details, err, reply);
       end;
 
       raise;
     end;
   end;
+
+  result := reply;
 
   if monitor.started then
     fMonitor.notifyFinished(monitor, request.details, result, finishedAt);

@@ -39,6 +39,7 @@ type
     method: string;
     url: string;
     queryString: string;
+    redirectCount: integer;
     headers: TNameValueArray;
     contentType: string;
     contentLength: int64;
@@ -54,7 +55,7 @@ type
 
   THttpErrorType = (
     heNone, heTimeout, heConnection, heDns, heCertificate, heCancelled,
-    heInvalidResponse, heTls, heUnknown
+    heInvalidResponse, heTls, heUnknown, heReplayBlocked
     );
 
   THttpResponseInfo = record
@@ -95,6 +96,8 @@ type
     kind: THttpMonitorKind;
     request: THttpRequestInfo;
     response: THttpResponseInfo;
+    localExceptionClass: string;
+    localErrorMessage: string;
   end;
 
   THttpMonitorHandler = reference to procedure(const event: THttpMonitorEvent);

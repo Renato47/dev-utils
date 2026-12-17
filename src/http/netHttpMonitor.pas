@@ -44,7 +44,8 @@ type
     procedure notifyException(
       const context: THttpMonitorContext;
       const details: THttpRequestInfo;
-      failure: Exception
+      failure: Exception;
+      const reply: IHttpResponse = nil
       );
   end;
 
@@ -105,10 +106,11 @@ end;
 procedure TNetHttpMonitor.notifyException(
   const context: THttpMonitorContext;
   const details: THttpRequestInfo;
-  failure: Exception
+  failure: Exception;
+  const reply: IHttpResponse
   );
 begin
-  notify(context, hmException, details, nil, now, failure);
+  notify(context, hmException, details, reply, now, failure);
 end;
 
 function monitorResponse(const reply: IHttpResponse; finishedAt: TDateTime; durationMs: int64): THttpResponseInfo;
@@ -167,13 +169,26 @@ begin
     event.request.fields := copy(details.fields, 0, length(details.fields));
 
     if assigned(reply) then
-      event.response := monitorResponse(reply, finishedAt, details.durationMs)
-    else if assigned(failure) then begin
-      event.response.hasError := true;
-      event.response.errorType := heUnknown;
-      event.response.exceptionClass := failure.className;
+      event.response := monitorResponse(reply, finishedAt, details.durationMs);
+
+    if assigned(failure) then begin
+      event.localExceptionClass := failure.className;
+      event.localErrorMessage := 'Falha local ao executar ou finalizar a requisicao HTTP';
+
+      if not event.response.hasError then begin
+        event.response.success := false;
+        event.response.hasError := true;
+        event.response.errorType := heUnknown;
+        event.response.exceptionClass := event.localExceptionClass;
+        event.response.errorMessage := event.localErrorMessage;
+      end;
+
+      if not assigned(reply) then begin
+        event.response.declaredContentLength := -1;
+        event.response.finishedAt := finishedAt;
+      end;
+
       event.response.durationMs := details.durationMs;
-      event.response.finishedAt := finishedAt;
     end;
 
     fNotifying := true;

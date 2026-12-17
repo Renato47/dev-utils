@@ -85,6 +85,8 @@ const
   //Seattle can follow HTTP 308 despite HandleRedirects=False. The RTL resets
   //the response stream before replaying the request, even for an empty body.
 type
+  EHttpReplayBlocked = class(ENetHTTPRequestException);
+
   TSingleRequestStream = class(TMemoryStream)
   protected
     procedure SetSize(const newSize: int64); override;
@@ -93,7 +95,7 @@ type
 procedure TSingleRequestStream.SetSize(const newSize: int64);
 begin
   if newSize = 0 then
-    raise ENetHTTPRequestException.Create('Reenvio automatico bloqueado pelo cliente');
+    raise EHttpReplayBlocked.Create('Reenvio automatico bloqueado pelo cliente');
 
   inherited SetSize(newSize);
 end;
@@ -326,6 +328,9 @@ end;
 
 function classifyTransportError(const err: Exception; code: integer): THttpErrorType;
 begin
+  if err is EHttpReplayBlocked then
+    exit(heReplayBlocked);
+
   if err is ENetHTTPCertificateException then
     exit(heCertificate);
 
@@ -341,13 +346,14 @@ begin
       result := heTimeout;
 
     ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
+      ERROR_CONNECTION_ABORTED, ERROR_NETNAME_DELETED,
       ERROR_CONNECTION_REFUSED, ERROR_NETWORK_UNREACHABLE,
-      ERROR_HOST_UNREACHABLE, WSAENETDOWN, WSAENETUNREACH,
-      WSAENETRESET, WSAECONNABORTED, WSAECONNRESET,
+      ERROR_NOT_CONNECTED, ERROR_HOST_UNREACHABLE, WSAENETDOWN,
+      WSAENETUNREACH, WSAENETRESET, WSAECONNABORTED, WSAECONNRESET,
       WSAECONNREFUSED, WSAEHOSTDOWN, WSAEHOSTUNREACH:
       result := heConnection;
 
-    ERROR_WINHTTP_NAME_NOT_RESOLVED, WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_DATA:
+    ERROR_WINHTTP_NAME_NOT_RESOLVED, WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_DATA, WSANO_RECOVERY:
       result := heDns;
 
     ERROR_WINHTTP_OPERATION_CANCELLED, ERROR_OPERATION_ABORTED, ERROR_CANCELLED:
@@ -381,7 +387,9 @@ function transportFailure(
   ): IHttpResponse;
 begin
   if err is EOSError then
-    code := EOSError(err).errorCode;
+    code := EOSError(err).errorCode
+  else if (err is EHttpReplayBlocked) or (err is EAbort) then
+    code := 0;
 
   result := THttpResponse.newFailure(details, finishedAt, classifyTransportError(err, code), code, err.className);
 end;
@@ -433,6 +441,7 @@ begin
 
     details.headers := copy(outgoing, 0, length(outgoing));
 
+    inc(details.redirectCount);
     dec(remaining);
   until false;
 end;
@@ -481,6 +490,20 @@ begin
 {$ENDIF}
 
       response := fClient.execute(request, responseStream, headers);
+
+      details.durationMs := timer.elapsedMilliseconds;
+      finishedAt := now;
+
+      if not assigned(response) or (response.statusCode < 100) or (response.statusCode > 599) then
+        exit(THttpResponse.newFailure(details, finishedAt, heInvalidResponse, 0, ''));
+
+      if fAllowCookies and assigned(response.cookies) then
+        storeCookies(TURI.Create(url), response.cookies.toArray);
+
+      if (fMaxRedirects > 0) and (response.statusCode div 100 = 3) then
+        location := response.headerValue['Location'];
+
+      result := THttpResponse.newResponse(response, details, finishedAt, responseStream);
     except
       on err: Exception do begin
 
@@ -502,17 +525,6 @@ begin
         exit(transportFailure(err, code, details, finishedAt));
       end;
     end;
-
-    details.durationMs := timer.elapsedMilliseconds;
-    finishedAt := now;
-
-    if fAllowCookies and assigned(response.cookies) then
-      storeCookies(TURI.Create(url), response.cookies.toArray);
-
-    if (fMaxRedirects > 0) and (response.statusCode div 100 = 3) then
-      location := response.headerValue['Location'];
-
-    result := THttpResponse.newResponse(response, details, finishedAt, responseStream);
   finally
     response := nil;
     //newResponse clears the variable when it takes ownership.

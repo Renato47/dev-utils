@@ -105,7 +105,8 @@ const
   descriptions: array [THttpErrorType] of string = (
     '', 'Tempo limite excedido', 'Falha de conexao', 'Falha de resolucao DNS',
     'Falha de certificado', 'Requisicao cancelada', 'Resposta HTTP invalida',
-    'Falha de negociacao TLS', 'Erro de transporte nao identificado'
+    'Falha de negociacao TLS', 'Erro de transporte nao identificado',
+    'Reenvio automatico bloqueado pelo cliente'
     );
 var
   failure: THttpResponse;
