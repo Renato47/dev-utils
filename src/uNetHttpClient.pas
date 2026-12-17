@@ -60,6 +60,25 @@ type
     function addFile(const fieldName, filePath: string): IFormData;
   end;
 
+  THttpBodyKind = (hbNone, hbText, hbForm, hbMultipart, hbBinary);
+
+  THttpRequestInfo = record
+    method: string;
+    url: string;
+    queryString: string;
+    headers: TNameValueArray;
+    contentType: string;
+    contentLength: int64;
+    bodyKind: THttpBodyKind;
+    body: string;
+    fields: TArray<TField>;
+    fileName: string;
+    startedAt: TDateTime;
+    durationMs: int64;
+
+    function headerValue(const name: string): string;
+  end;
+
   THttpErrorType = (
     heNone, heTimeout, heConnection, heDns, heCertificate, heCancelled,
     heInvalidResponse, heTls, heUnknown
@@ -67,6 +86,7 @@ type
 
   IHttpResponse = interface
     function requestInfo: string;
+    function requestDetails: THttpRequestInfo;
 
     function statusCode: integer;
     function data: string;
@@ -93,6 +113,7 @@ type
   THttpResponse = class(TInterfacedObject, IHttpResponse)
   private
     fRequestInfo: string;
+    fRequestDetails: THttpRequestInfo;
     fData: string;
     fDataLoaded: boolean;
     fContentType: string;
@@ -109,6 +130,7 @@ type
     constructor Create(response: System.Net.HttpClient.IHttpResponse; info: string);
 
     function requestInfo: string;
+    function requestDetails: THttpRequestInfo;
 
     function statusCode: integer;
     function data: string;
@@ -274,6 +296,7 @@ uses
 {$ENDIF}
 {$ENDIF}
 
+  System.Diagnostics,
   System.SysUtils,
   System.NetEncoding,
   System.TypInfo;
@@ -291,6 +314,18 @@ begin
       exit(n);
 
   result := -1;
+end;
+
+function THttpRequestInfo.headerValue(const name: string): string;
+var
+  index: integer;
+begin
+  index := headerIndex(headers, name);
+
+  if index < 0 then
+    exit('');
+
+  result := headers[index].value;
 end;
 
 procedure putHeader(var headers: TNameValueArray; const key, value: string);
@@ -866,7 +901,12 @@ begin
 
 end;
 
-function transportFailure(const err: Exception; code: integer; const url: string): IHttpResponse;
+function transportFailure(
+  const err: Exception;
+  code: integer;
+  const url: string;
+  const details: THttpRequestInfo
+  ): IHttpResponse;
 const
   descriptions: array [THttpErrorType] of string = (
     '', 'Tempo limite excedido', 'Falha de conexao', 'Falha de resolucao DNS',
@@ -891,6 +931,7 @@ begin
     message := message + ' - ' + err.message;
 
   failure := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + message);
+  failure.fRequestDetails := details;
   result := failure;
 
   failure.fErrorType := category;
@@ -923,7 +964,63 @@ var
   content, info, resolvedUrl, requestUrl: string;
   responseStream: TSingleRequestStream;
   wrapper: THttpResponse;
+  details: THttpRequestInfo;
+  timer: TStopwatch;
+
+  procedure captureRequest;
+  var
+    separator, i: integer;
+  begin
+    details := default (THttpRequestInfo);
+    details.method := methods[kind];
+    details.url := requestUrl;
+
+    separator := pos('#', details.url);
+
+    if separator > 0 then
+      setLength(details.url, separator - 1);
+
+    separator := pos('?', details.url);
+
+    if separator > 0 then
+      details.queryString := copy(details.url, separator + 1, maxInt);
+
+    details.headers := copy(headers, 0, length(headers));
+    details.body := content;
+
+    if stream <> nil then begin
+      details.contentLength := stream.size;
+
+      if kind in [rkPostForm, rkPutForm] then
+        details.bodyKind := hbForm
+      else
+        details.bodyKind := hbText;
+    end
+    else if source <> nil then begin
+      details.bodyKind := hbBinary;
+      details.contentLength := source.size;
+
+      if source is TFileStream then
+        details.fileName := extractFileName(TFileStream(source).fileName);
+    end
+    else if kind = rkPostMultipart then begin
+      putHeader(details.headers, 'Content-Type', multipart.MimeTypeHeader);
+
+      details.bodyKind := hbMultipart;
+      details.contentLength := multipart.stream.size;
+      details.fields := formData.fields;
+      details.fields := copy(details.fields, 0, length(details.fields));
+
+      for i := 0 to high(details.fields) do
+        if details.fields[i].fieldType = 'file' then
+          details.fields[i].value := extractFileName(details.fields[i].value);
+    end;
+
+    details.contentType := details.headerValue('Content-Type');
+  end;
+
 begin
+  multipart := nil;
   responseStream := nil;
   stream := nil;
   originalPosition := -1;
@@ -978,6 +1075,13 @@ begin
     if kind in [rkDeleteJson, rkPostJson, rkPostForm, rkPutJson, rkPutForm, rkPatch] then
       stream := TStringStream.Create(content, TEncoding.UTF8);
 
+    if kind = rkPostMultipart then
+      multipart := formData.getMultipartObj;
+
+    captureRequest;
+    details.startedAt := now;
+    timer := TStopwatch.StartNew;
+
     try
 
 {$IFDEF MSWINDOWS}
@@ -989,7 +1093,6 @@ begin
       request := fRequest.getRequest(methods[kind], requestUrl);
 
       if kind = rkPostMultipart then begin
-        multipart := formData.getMultipartObj;
         request.sourceStream := multipart.stream;
         request.sourceStream.position := 0;
         request.addHeader('Content-Type', multipart.MimeTypeHeader);
@@ -1025,10 +1128,12 @@ begin
         if not((err is ENetException) or (err is EOSError) or (err is EAbort)) then
           raise;
 
-        exit(transportFailure(err, code, resolvedUrl));
+        details.durationMs := timer.elapsedMilliseconds;
+        exit(transportFailure(err, code, resolvedUrl, details));
       end;
     end;
 
+    details.durationMs := timer.elapsedMilliseconds;
     try
       info := generateRequestInfo(methods[kind], resolvedUrl, content, headers, queryParams, formData);
     except
@@ -1038,6 +1143,7 @@ begin
 
     wrapper := THttpResponse.Create(response, info);
     result := wrapper;
+    wrapper.fRequestDetails := details;
     wrapper.fResponseStream := responseStream;
     responseStream := nil;
   finally
@@ -1340,6 +1446,13 @@ begin
   end;
 
   result := fData;
+end;
+
+function THttpResponse.requestDetails: THttpRequestInfo;
+begin
+  result := fRequestDetails;
+  result.headers := copy(fRequestDetails.headers, 0, length(fRequestDetails.headers));
+  result.fields := copy(fRequestDetails.fields, 0, length(fRequestDetails.fields));
 end;
 
 function THttpResponse.requestInfo: string;
