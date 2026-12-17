@@ -86,6 +86,8 @@ type
     function hasContent: boolean;
     function isJson: boolean;
     function isText: boolean;
+
+    procedure saveToStream(destination: TStream);
   end;
 
   THttpResponse = class(TInterfacedObject, IHttpResponse)
@@ -126,6 +128,8 @@ type
     function hasContent: boolean;
     function isJson: boolean;
     function isText: boolean;
+
+    procedure saveToStream(destination: TStream);
   end;
 
   IHttpClient = interface
@@ -152,9 +156,15 @@ type
     function post(url: string; queryParams: IQueryParams): IHttpResponse; overload;
     function post(url: string; formData: IFormData): IHttpResponse; overload;
 
+    function postStream(const url: string; source: TStream; const contentType: string = ''): IHttpResponse;
+    function postFile(const url, filePath: string; const contentType: string = ''): IHttpResponse;
+
     function put(url, rawText: string): IHttpResponse; overload;
     function put(url, key, value: string): IHttpResponse; overload;
     function put(url: string; keyValuePairs: TArray<TKeyValuePair>): IHttpResponse; overload;
+
+    function putStream(const url: string; source: TStream; const contentType: string = ''): IHttpResponse;
+    function putFile(const url, filePath: string; const contentType: string = ''): IHttpResponse;
 
     function patch(url, rawText: string): IHttpResponse;
 
@@ -165,7 +175,7 @@ type
   THttpRequest = class(TInterfacedObject, IHttpClient)
   private type
     TRequestKind = (rkGet, rkDelete, rkDeleteJson, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson,
-      rkPutForm, rkPatch);
+      rkPutForm, rkPatch, rkPostStream, rkPutStream);
   private
     fBaseUrl: string;
     fRequest: THttpClient;
@@ -178,13 +188,17 @@ type
 
     function setCredential(const headerName, value: string; common: boolean): IHttpClient;
 
+    function sendFile(kind: TRequestKind; const url, filePath, contentType: string): IHttpResponse;
+
     function executeRequest(
       kind: TRequestKind;
       const url: string;
       const rawText: string = '';
       const queryParams: IQueryParams = nil;
       const formData: IFormData = nil;
-      const pairs: TArray<TKeyValuePair> = nil
+      const pairs: TArray<TKeyValuePair> = nil;
+      source: TStream = nil;
+      const mediaType: string = ''
       ): IHttpResponse;
 
     function buildHeaders(kind: TRequestKind): TNameValueArray;
@@ -227,9 +241,15 @@ type
     function post(url: string; queryParams: IQueryParams): IHttpResponse; overload;
     function post(url: string; formData: IFormData): IHttpResponse; overload;
 
+    function postStream(const url: string; source: TStream; const contentType: string = ''): IHttpResponse;
+    function postFile(const url, filePath: string; const contentType: string = ''): IHttpResponse;
+
     function put(url, rawText: string): IHttpResponse; overload;
     function put(url, key, value: string): IHttpResponse; overload;
     function put(url: string; keyValuePairs: TArray<TKeyValuePair>): IHttpResponse; overload;
+
+    function putStream(const url: string; source: TStream; const contentType: string = ''): IHttpResponse;
+    function putFile(const url, filePath: string; const contentType: string = ''): IHttpResponse;
 
     function patch(url, rawText: string): IHttpResponse;
 
@@ -885,13 +905,17 @@ function THttpRequest.executeRequest(
   const rawText: string;
   const queryParams: IQueryParams;
   const formData: IFormData;
-  const pairs: TArray<TKeyValuePair>
+  const pairs: TArray<TKeyValuePair>;
+  source: TStream;
+  const mediaType: string
   ): IHttpResponse;
 const
-  methods: array [TRequestKind] of string = ('GET', 'DELETE', 'DELETE', 'POST', 'POST', 'POST', 'PUT', 'PUT', 'PATCH');
+  methods: array [TRequestKind] of string = ('GET', 'DELETE', 'DELETE', 'POST', 'POST', 'POST', 'PUT', 'PUT', 'PATCH',
+    'POST', 'PUT');
 var
   headers: TNameValueArray;
   stream: TStringStream;
+  originalPosition: int64;
   request: System.Net.HttpClient.IHttpRequest;
   multipart: TMultipartFormData;
   code: integer;
@@ -902,9 +926,40 @@ var
 begin
   responseStream := nil;
   stream := nil;
+  originalPosition := -1;
 
   try
     headers := buildHeaders(kind);
+    if kind in [rkPostStream, rkPutStream] then begin
+      if source = nil then
+        raise EArgumentNilException.Create('source');
+
+      if mediaType.contains(#13) or mediaType.contains(#10) then
+        raise EArgumentException.Create('Content-Type invalido');
+
+      if mediaType.trim <> '' then
+        putHeader(headers, 'Content-Type', mediaType.trim)
+      else if headerIndex(headers, 'Content-Type') < 0 then
+        putHeader(headers, 'Content-Type', 'application/octet-stream');
+
+      originalPosition := source.position;
+
+      if originalPosition < 0 then
+        raise EStreamError.Create('Stream sem suporte a posicionamento');
+
+      source.position := 0;
+
+      if (source.position <> 0) or (source.size < 0) then
+        raise EStreamError.Create('Stream sem suporte a posicionamento');
+
+{$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
+
+      if source.size > high(cardinal) then
+        raise EStreamError.Create('Arquivo excede o limite de envio do WinHTTP');
+
+{$ENDIF}
+
+    end;
 
     resolvedUrl := resolveUrl(url);
     requestUrl := resolvedUrl;
@@ -939,6 +994,8 @@ begin
         request.sourceStream.position := 0;
         request.addHeader('Content-Type', multipart.MimeTypeHeader);
       end
+      else if source <> nil then
+        request.sourceStream := source
       else
         request.sourceStream := stream;
 
@@ -989,6 +1046,9 @@ begin
     request := nil;
     clearHeaders;
     stream.free;
+
+    if originalPosition >= 0 then
+      source.position := originalPosition;
   end;
 end;
 
@@ -1000,6 +1060,44 @@ end;
 function THttpRequest.get(url: string; queryParams: IQueryParams): IHttpResponse;
 begin
   result := executeRequest(rkGet, url, '', queryParams);
+end;
+
+function THttpRequest.postStream(const url: string; source: TStream; const contentType: string): IHttpResponse;
+begin
+  result := executeRequest(rkPostStream, url, '', nil, nil, nil, source, contentType);
+end;
+
+function THttpRequest.putStream(const url: string; source: TStream; const contentType: string): IHttpResponse;
+begin
+  result := executeRequest(rkPutStream, url, '', nil, nil, nil, source, contentType);
+end;
+
+function THttpRequest.sendFile(kind: TRequestKind; const url, filePath, contentType: string): IHttpResponse;
+var
+  source: TFileStream;
+begin
+  try
+    source := TFileStream.Create(filePath, fmOpenRead or fmShareDenyWrite);
+  except
+    clearHeaders;
+    raise;
+  end;
+
+  try
+    result := executeRequest(kind, url, '', nil, nil, nil, source, contentType);
+  finally
+    source.free;
+  end;
+end;
+
+function THttpRequest.postFile(const url, filePath, contentType: string): IHttpResponse;
+begin
+  result := sendFile(rkPostStream, url, filePath, contentType);
+end;
+
+function THttpRequest.putFile(const url, filePath, contentType: string): IHttpResponse;
+begin
+  result := sendFile(rkPutStream, url, filePath, contentType);
 end;
 
 function THttpRequest.delete(url: string): IHttpResponse;
@@ -1249,15 +1347,46 @@ begin
   result := fRequestInfo;
 end;
 
-procedure THttpResponse.saveFile(filePath: string);
+procedure THttpResponse.saveToStream(destination: TStream);
+var
+  source: TStream;
+  originalPosition: int64;
 begin
-  if fResponse = nil then
+  if destination = nil then
+    raise EArgumentNilException.Create('destination');
+
+  if not hasResponse then
     exit;
 
-  if fResponse.contentStream = nil then
+  source := fResponse.contentStream;
+
+  if source = nil then
     exit;
 
-  TMemoryStream(fResponse.contentStream).saveToFile(filePath);
+  if source = destination then
+    raise EArgumentException.Create('Origem e destino devem ser diferentes');
+
+  originalPosition := source.position;
+  try
+    destination.copyFrom(source, 0);
+  finally
+    source.position := originalPosition;
+  end;
+end;
+
+procedure THttpResponse.saveFile(filePath: string);
+var
+  destination: TFileStream;
+begin
+  if not hasResponse or (fResponse.contentStream = nil) then
+    exit;
+
+  destination := TFileStream.Create(filePath, fmCreate);
+  try
+    saveToStream(destination);
+  finally
+    destination.free;
+  end;
 end;
 
 function THttpResponse.statusCode: integer;

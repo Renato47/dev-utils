@@ -10,7 +10,8 @@ uses
   RarUtils in '..\RarUtils.pas',
   uIniFiles in '..\uIniFiles.pas',
   JsonUtils in '..\JsonUtils.pas',
-  JsonUtils.test in 'JsonUtils.test.pas';
+  JsonUtils.test in 'JsonUtils.test.pas',
+  uNetHttpClient in '..\uNetHttpClient.pas';
 
 begin
   System.ReportMemoryLeaksOnShutdown := True; //report mostra no terminal quando está fechando.
