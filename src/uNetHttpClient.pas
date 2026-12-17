@@ -137,7 +137,8 @@ type
 
     function delete(url: string): IHttpResponse;
 
-    function get(url: string): IHttpResponse;
+    function get(url: string): IHttpResponse; overload;
+    function get(url: string; queryParams: IQueryParams): IHttpResponse; overload;
 
     function post(url, rawText: string): IHttpResponse; overload;
     function post(url: string; queryParams: IQueryParams): IHttpResponse; overload;
@@ -199,7 +200,8 @@ type
 
     function delete(url: string): IHttpResponse;
 
-    function get(url: string): IHttpResponse;
+    function get(url: string): IHttpResponse; overload;
+    function get(url: string; queryParams: IQueryParams): IHttpResponse; overload;
 
     function post(url, rawText: string): IHttpResponse; overload;
     function post(url: string; queryParams: IQueryParams): IHttpResponse; overload;
@@ -473,7 +475,7 @@ begin
   for pair in headers do
     result := result + sLineBreak + pair.name + ': ' + pair.value;
 
-  if queryParams <> nil then begin
+  if (queryParams <> nil) and (method = 'POST') then begin
     result := result + sLineBreak + 'Query Params: ' + contentAsString;
   end
   else if formData <> nil then begin
@@ -509,18 +511,83 @@ begin
   result := THttpRequest.Create;
 end;
 
+procedure appendFormComponent(builder: TStringBuilder; const value: string);
+const
+  hex = '0123456789ABCDEF';
+var
+  b: byte;
+begin
+  for b in TEncoding.UTF8.getBytes(value) do
+    case b of
+      ord('A') .. ord('Z'), ord('a') .. ord('z'), ord('0') .. ord('9'),
+        ord('*'), ord('-'), ord('.'), ord('_'):
+        builder.append(char(b));
+
+      ord(' '):
+        builder.append('+');
+
+      else
+        builder
+          .append('%')
+          .append(hex[(b shr 4) + 1])
+          .append(hex[(b and $0F) + 1]);
+    end;
+end;
+
 function formContent(const pairs: TArray<TKeyValuePair>): string;
 var
-  rPair: TKeyValuePair;
+  builder: TStringBuilder;
+  pair: TKeyValuePair;
 begin
-  result := '';
+  builder := TStringBuilder.Create;
 
-  for rPair in pairs do begin
-    if not result.isEmpty then
-      result := result + '&';
+  try
+    for pair in pairs do begin
+      if builder.length > 0 then
+        builder.append('&');
 
-    result := result + rPair.key + '=' + rPair.value;
+      appendFormComponent(builder, pair.key);
+      builder.append('=');
+      appendFormComponent(builder, pair.value);
+    end;
+
+    result := builder.toString;
+  finally
+    builder.free;
   end;
+end;
+
+function appendQuery(const url: string; const params: IQueryParams): string;
+var
+  query, fragment: string;
+  index: integer;
+begin
+  result := url;
+
+  if not assigned(params) then
+    exit;
+
+  query := params.getContent;
+
+  if query = '' then
+    exit;
+
+  query := query.replace('+', '%20').replace('*', '%2A').replace('%7E', '~');
+
+  index := pos('#', url);
+  if index > 0 then begin
+    fragment := copy(url, index, maxInt);
+    result := copy(url, 1, index - 1);
+  end;
+
+  index := pos('?', result);
+
+  if index = 0 then
+    result := result + '?'
+  else if (index < length(result)) and not result.endsWith('&') then
+    result := result + '&';
+
+  result := result + query + fragment;
 end;
 
 function classifyTransportError(const err: Exception; code: integer): THttpErrorType;
@@ -622,12 +689,16 @@ var
   multipart: TMultipartFormData;
   code: integer;
   response: System.Net.HttpClient.IHttpResponse;
-  content, info: string;
+  content, info, requestUrl: string;
 begin
   stream := nil;
 
   try
     headers := buildHeaders(kind);
+
+    requestUrl := url;
+    if kind = rkGet then
+      requestUrl := appendQuery(url, queryParams);
 
     case kind of
       rkPostForm: content := queryParams.getContent;
@@ -648,7 +719,7 @@ begin
 
 {$ENDIF}
 
-      request := fRequest.getRequest(methods[kind], url);
+      request := fRequest.getRequest(methods[kind], requestUrl);
 
       if kind = rkPostMultipart then begin
         multipart := formData.getMultipartObj;
@@ -704,6 +775,11 @@ end;
 function THttpRequest.get(url: string): IHttpResponse;
 begin
   result := executeRequest(rkGet, url);
+end;
+
+function THttpRequest.get(url: string; queryParams: IQueryParams): IHttpResponse;
+begin
+  result := executeRequest(rkGet, url, '', queryParams);
 end;
 
 function THttpRequest.delete(url: string): IHttpResponse;
