@@ -135,7 +135,8 @@ type
 
     function basicAuthentication(username, password: string): IHttpClient;
 
-    function delete(url: string): IHttpResponse;
+    function delete(url: string): IHttpResponse; overload;
+    function delete(url, rawText: string): IHttpResponse; overload;
 
     function get(url: string): IHttpResponse; overload;
     function get(url: string; queryParams: IQueryParams): IHttpResponse; overload;
@@ -156,7 +157,8 @@ type
 
   THttpRequest = class(TInterfacedObject, IHttpClient)
   private type
-    TRequestKind = (rkGet, rkDelete, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson, rkPutForm, rkPatch);
+    TRequestKind = (rkGet, rkDelete, rkDeleteJson, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson,
+      rkPutForm, rkPatch);
   private
     fRequest: THttpClient;
 
@@ -198,7 +200,8 @@ type
 
     function basicAuthentication(username, password: string): IHttpClient;
 
-    function delete(url: string): IHttpResponse;
+    function delete(url: string): IHttpResponse; overload;
+    function delete(url, rawText: string): IHttpResponse; overload;
 
     function get(url: string): IHttpResponse; overload;
     function get(url: string; queryParams: IQueryParams): IHttpResponse; overload;
@@ -336,7 +339,7 @@ begin
     dropHeader(result, 'Content-Type')
   else if headerIndex(result, 'Content-Type') < 0 then
     case kind of
-      rkPostJson, rkPutJson, rkPatch: putHeader(result, 'Content-Type', 'application/json');
+      rkDeleteJson, rkPostJson, rkPutJson, rkPatch: putHeader(result, 'Content-Type', 'application/json');
 
       rkPostForm, rkPutForm: putHeader(result, 'Content-Type', 'application/x-www-form-urlencoded');
     end;
@@ -681,7 +684,7 @@ function THttpRequest.executeRequest(
   const pairs: TArray<TKeyValuePair>
   ): IHttpResponse;
 const
-  methods: array [TRequestKind] of string = ('GET', 'DELETE', 'POST', 'POST', 'POST', 'PUT', 'PUT', 'PATCH');
+  methods: array [TRequestKind] of string = ('GET', 'DELETE', 'DELETE', 'POST', 'POST', 'POST', 'PUT', 'PUT', 'PATCH');
 var
   headers: TNameValueArray;
   stream: TStringStream;
@@ -708,7 +711,7 @@ begin
       else content := rawText;
     end;
 
-    if kind in [rkPostJson, rkPostForm, rkPutJson, rkPutForm, rkPatch] then
+    if kind in [rkDeleteJson, rkPostJson, rkPostForm, rkPutJson, rkPutForm, rkPatch] then
       stream := TStringStream.Create(content, TEncoding.UTF8);
 
     try
@@ -785,6 +788,11 @@ end;
 function THttpRequest.delete(url: string): IHttpResponse;
 begin
   result := executeRequest(rkDelete, url);
+end;
+
+function THttpRequest.delete(url, rawText: string): IHttpResponse;
+begin
+  result := executeRequest(rkDeleteJson, url, rawText);
 end;
 
 function THttpRequest.patch(url, rawText: string): IHttpResponse;
