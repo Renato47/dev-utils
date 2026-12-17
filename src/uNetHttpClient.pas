@@ -59,6 +59,11 @@ type
     function addFile(const fieldName, filePath: string): IFormData;
   end;
 
+  THttpErrorType = (
+    heNone, heTimeout, heConnection, heDns, heCertificate, heCancelled,
+    heInvalidResponse, heTls, heUnknown
+    );
+
   IHttpResponse = interface
     function requestInfo: string;
 
@@ -67,11 +72,22 @@ type
 
     function success: boolean;
     procedure saveFile(filePath: string);
+
+    function hasResponse: boolean;
+    function hasError: boolean;
+    function errorType: THttpErrorType;
+    function errorCode: integer;
+    function errorMessage: string;
+    function exceptionClass: string;
   end;
 
   THttpResponse = class(TInterfacedObject, IHttpResponse)
   private
     fRequestInfo: string;
+    fErrorType: THttpErrorType;
+    fErrorCode: integer;
+    fErrorMessage: string;
+    fExceptionClass: string;
 
     fResponse: System.Net.HttpClient.IHttpResponse;
   public
@@ -84,6 +100,13 @@ type
 
     function success: boolean;
     procedure saveFile(filePath: string);
+
+    function hasResponse: boolean;
+    function hasError: boolean;
+    function errorType: THttpErrorType;
+    function errorCode: integer;
+    function errorMessage: string;
+    function exceptionClass: string;
   end;
 
   IHttpClient = interface
@@ -180,11 +203,17 @@ implementation
 
 uses
 
-{$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
+{$IFDEF MSWINDOWS}
 
-  System.Rtti,
+  Winapi.Windows,
+  Winapi.WinSock2,
   Winapi.WinHttp,
 
+{$IF CompilerVersion < 34.0}
+
+  System.Rtti,
+
+{$ENDIF}
 {$ENDIF}
 
   System.SysUtils,
@@ -478,6 +507,88 @@ begin
   end;
 end;
 
+function classifyTransportError(const err: Exception; code: integer): THttpErrorType;
+begin
+  if err is ENetHTTPCertificateException then
+    exit(heCertificate);
+
+  if err is EAbort then
+    exit(heCancelled);
+
+  result := heUnknown;
+
+{$IFDEF MSWINDOWS}
+
+  case code of
+    ERROR_WINHTTP_TIMEOUT, ERROR_TIMEOUT, WSAETIMEDOUT:
+      result := heTimeout;
+
+    ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
+      ERROR_CONNECTION_REFUSED, ERROR_NETWORK_UNREACHABLE,
+      ERROR_HOST_UNREACHABLE, WSAENETDOWN, WSAENETUNREACH,
+      WSAENETRESET, WSAECONNABORTED, WSAECONNRESET,
+      WSAECONNREFUSED, WSAEHOSTDOWN, WSAEHOSTUNREACH:
+      result := heConnection;
+
+    ERROR_WINHTTP_NAME_NOT_RESOLVED, WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_DATA:
+      result := heDns;
+
+    ERROR_WINHTTP_OPERATION_CANCELLED, ERROR_OPERATION_ABORTED, ERROR_CANCELLED:
+      result := heCancelled;
+
+    ERROR_WINHTTP_SECURE_CERT_DATE_INVALID, ERROR_WINHTTP_SECURE_CERT_CN_INVALID,
+      ERROR_WINHTTP_SECURE_INVALID_CA, ERROR_WINHTTP_SECURE_CERT_REV_FAILED,
+      ERROR_WINHTTP_SECURE_INVALID_CERT, ERROR_WINHTTP_SECURE_CERT_REVOKED,
+      ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE, ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED,
+      ERROR_WINHTTP_CLIENT_CERT_NO_PRIVATE_KEY, ERROR_WINHTTP_CLIENT_CERT_NO_ACCESS_PRIVATE_KEY:
+      result := heCertificate;
+
+    ERROR_WINHTTP_SECURE_CHANNEL_ERROR, ERROR_WINHTTP_SECURE_FAILURE:
+      result := heTls;
+
+    ERROR_WINHTTP_INVALID_SERVER_RESPONSE, ERROR_WINHTTP_INVALID_HEADER,
+      ERROR_WINHTTP_HEADER_SIZE_OVERFLOW, ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW,
+      ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW:
+      result := heInvalidResponse;
+  end;
+
+{$ENDIF}
+
+end;
+
+function transportFailure(const err: Exception; code: integer; const url: string): IHttpResponse;
+const
+  descriptions: array [THttpErrorType] of string = (
+    '', 'Tempo limite excedido', 'Falha de conexao', 'Falha de resolucao DNS',
+    'Falha de certificado', 'Requisicao cancelada', 'Resposta HTTP invalida',
+    'Falha de negociacao TLS', 'Erro de transporte nao identificado'
+    );
+var
+  failure: THttpResponse;
+  category: THttpErrorType;
+  message: string;
+begin
+  if err is EOSError then
+    code := EOSError(err).errorCode;
+
+  category := classifyTransportError(err, code);
+  message := descriptions[category];
+
+  if code <> 0 then
+    message := message + ' (' + intToStr(code) + ')';
+
+  if err.message <> '' then
+    message := message + ' - ' + err.message;
+
+  failure := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + message);
+  result := failure;
+
+  failure.fErrorType := category;
+  failure.fErrorCode := code;
+  failure.fErrorMessage := message;
+  failure.fExceptionClass := err.className;
+end;
+
 function THttpRequest.executeRequest(
   kind: TRequestKind;
   const url: string;
@@ -491,6 +602,9 @@ const
 var
   headers: TNameValueArray;
   stream: TStringStream;
+  request: System.Net.HttpClient.IHttpRequest;
+  multipart: TMultipartFormData;
+  code: integer;
   response: System.Net.HttpClient.IHttpResponse;
   content, info: string;
 begin
@@ -511,22 +625,49 @@ begin
       stream := TStringStream.Create(content, TEncoding.UTF8);
 
     try
-      case kind of
-        rkGet: response := fRequest.get(url, nil, headers);
 
-        rkDelete: response := fRequest.delete(url, nil, headers);
+{$IFDEF MSWINDOWS}
 
-        rkPostJson, rkPostForm: response := fRequest.post(url, stream, nil, headers);
+      setLastError(0);
 
-        rkPostMultipart: response := fRequest.post(url, formData.getMultipartObj, nil, headers);
+{$ENDIF}
 
-        rkPutJson, rkPutForm: response := fRequest.put(url, stream, nil, headers);
+      request := fRequest.getRequest(methods[kind], url);
 
-        rkPatch: response := fRequest.patch(url, stream, nil, headers);
-      end;
+      if kind = rkPostMultipart then begin
+        multipart := formData.getMultipartObj;
+        request.sourceStream := multipart.stream;
+        request.sourceStream.position := 0;
+        request.addHeader('Content-Type', multipart.MimeTypeHeader);
+      end
+      else
+        request.sourceStream := stream;
+
+{$IFDEF MSWINDOWS}
+
+      setLastError(0);
+
+{$ENDIF}
+
+      response := fRequest.execute(request, nil, headers);
     except
-      on err: Exception do
-        exit(THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + err.message));
+      on err: Exception do begin
+
+{$IFDEF MSWINDOWS}
+
+        code := getLastError;
+
+{$ELSE}
+
+        code := 0;
+
+{$ENDIF}
+
+        if not((err is ENetException) or (err is EOSError) or (err is EAbort)) then
+          raise;
+
+        exit(transportFailure(err, code, url));
+      end;
     end;
 
     try
@@ -538,6 +679,7 @@ begin
 
     result := THttpResponse.Create(response, info);
   finally
+    request := nil;
     clearHeaders;
     stream.free;
   end;
@@ -596,8 +738,42 @@ end;
 constructor THttpResponse.Create(response: System.Net.HttpClient.IHttpResponse; info: string);
 begin
   fResponse := response;
-
   fRequestInfo := info;
+
+  if not assigned(response) then begin
+    fErrorType := heUnknown;
+    fErrorMessage := info;
+  end;
+end;
+
+function THttpResponse.hasResponse: boolean;
+begin
+  result := assigned(fResponse);
+end;
+
+function THttpResponse.hasError: boolean;
+begin
+  result := fErrorType <> heNone;
+end;
+
+function THttpResponse.errorType: THttpErrorType;
+begin
+  result := fErrorType;
+end;
+
+function THttpResponse.errorCode: integer;
+begin
+  result := fErrorCode;
+end;
+
+function THttpResponse.errorMessage: string;
+begin
+  result := fErrorMessage;
+end;
+
+function THttpResponse.exceptionClass: string;
+begin
+  result := fExceptionClass;
 end;
 
 function THttpResponse.data: string;
