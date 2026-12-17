@@ -238,7 +238,6 @@ type
 
     fCommonHeaders: System.Net.URLClient.TNameValueArray;
     fHeaders: System.Net.URLClient.TNameValueArray;
-    fApiKeyNames: TNameValueArray;
 
     function resolveUrl(const url: string): string;
 
@@ -260,14 +259,6 @@ type
     function buildHeaders(kind: TRequestKind): TNameValueArray;
     procedure clearHeaders;
 
-    function generateRequestInfo(
-      const method: string;
-      const url: string;
-      const contentAsString: string;
-      const headers: TNameValueArray;
-      queryParams: IQueryParams;
-      formData: IFormData = nil
-      ): string;
   public
     constructor Create;
     destructor Destroy; override;
@@ -331,6 +322,7 @@ uses
 {$ENDIF}
 
   System.Diagnostics,
+  System.StrUtils,
   System.SysUtils,
   System.NetEncoding,
   System.TypInfo;
@@ -484,7 +476,6 @@ begin
 
   validateCredential(value);
 
-  putHeader(fApiKeyNames, headerName, '');
   result := setCredential(headerName, value, common);
 end;
 
@@ -757,61 +748,6 @@ begin
   inherited;
 end;
 
-function THttpRequest.generateRequestInfo(
-  const method: string;
-  const url: string;
-  const contentAsString: string;
-  const headers: TNameValueArray;
-  queryParams: IQueryParams;
-  formData: IFormData = nil
-  ): string;
-var
-  rURI: TURI;
-  pair: TNameValuePair;
-  rField: TField;
-begin
-  rURI := TURI.Create(url);
-
-  result := method + ' ' + rURI.Path + ' HTTP/1.1'
-    + sLineBreak + 'Host: ' + rURI.host;
-
-  if rURI.port <> 80 then
-    result := result + ':' + rURI.port.toString;
-
-  for pair in headers do
-    result := result + sLineBreak + pair.name + ': ' + pair.value;
-
-  if (queryParams <> nil) and (method = 'POST') then begin
-    result := result + sLineBreak + 'Query Params: ' + contentAsString;
-  end
-  else if formData <> nil then begin
-    result := result
-      + sLineBreak + 'Content-Type: ' + formData.getMultipartObj.MimeTypeHeader + sLineBreak + sLineBreak;
-
-    if length(formData.fields) > 0 then
-      result := result + '--' + formData.getMultipartObj.MimeTypeHeader.replace('multipart/form-data; boundary=', '');
-
-    for rField in formData.fields do begin
-      if rField.fieldType = 'file' then
-        result := result + sLineBreak +
-          'Content-Disposition: form-data; name="' + rField.key + '"; filename="' + extractFileName(rField.value) + '"'
-        //+ sLineBreak + 'Content-Type: image/png'
-          + sLineBreak + sLineBreak + '(data)'
-      else
-        result := result + sLineBreak
-          + 'Content-Disposition: form-data; name="' + rField.key + '"' + sLineBreak
-          + sLineBreak
-          + rField.value;
-
-      result := result + sLineBreak
-        + '--' + formData.getMultipartObj.MimeTypeHeader.replace('multipart/form-data; boundary=', '');
-    end;
-  end;
-
-  if not contentAsString.isEmpty then
-    result := result + sLineBreak + sLineBreak + '(uncoded)' + sLineBreak + contentAsString;
-end;
-
 class function THttpRequest.New: IHttpClient;
 begin
   result := THttpRequest.Create;
@@ -948,7 +884,6 @@ end;
 function transportFailure(
   const err: Exception;
   code: integer;
-  const url: string;
   const details: THttpRequestInfo
   ): IHttpResponse;
 const
@@ -971,10 +906,7 @@ begin
   if code <> 0 then
     message := message + ' (' + intToStr(code) + ')';
 
-  if err.message <> '' then
-    message := message + ' - ' + err.message;
-
-  failure := THttpResponse.Create(nil, 'Erro ao acessar [' + url + ']' + sLineBreak + message);
+  failure := THttpResponse.Create(nil, message);
   failure.fRequestDetails := details;
   result := failure;
 
@@ -1005,7 +937,7 @@ var
   multipart: TMultipartFormData;
   code: integer;
   response: System.Net.HttpClient.IHttpResponse;
-  content, info, resolvedUrl, requestUrl: string;
+  content, resolvedUrl, requestUrl: string;
   responseStream: TSingleRequestStream;
   wrapper: THttpResponse;
   details: THttpRequestInfo;
@@ -1175,21 +1107,14 @@ begin
           raise;
 
         details.durationMs := timer.elapsedMilliseconds;
-        exit(transportFailure(err, code, resolvedUrl, details));
+        exit(transportFailure(err, code, details));
       end;
     end;
 
     details.durationMs := timer.elapsedMilliseconds;
     finishedAt := now;
 
-    try
-      info := generateRequestInfo(methods[kind], resolvedUrl, content, headers, queryParams, formData);
-    except
-      on err: Exception do
-        info := methods[kind] + ' - diagnostico indisponivel (' + err.className + ')';
-    end;
-
-    wrapper := THttpResponse.Create(response, info);
+    wrapper := THttpResponse.Create(response, '');
     result := wrapper;
 
     wrapper.fRequestDetails := details;
@@ -1363,7 +1288,7 @@ begin
   end
   else begin
     fErrorType := heUnknown;
-    fErrorMessage := info;
+    fErrorMessage := 'Falha de transporte';
   end;
 end;
 
@@ -1574,8 +1499,28 @@ begin
 end;
 
 function THttpResponse.requestInfo: string;
+var
+  details: THttpRequestInfo;
+  pair: TNameValuePair;
+  field: TField;
 begin
-  result := fRequestInfo;
+  if fRequestDetails.method = '' then
+    exit(fRequestInfo);
+
+  details := requestDetails;
+  result := details.method + ' ' + details.url;
+
+  for pair in details.headers do
+    result := result + sLineBreak + pair.name + ': ' + pair.value;
+
+  if details.body <> '' then
+    result := result + sLineBreak + sLineBreak + details.body;
+
+  for field in details.fields do
+    result := result + sLineBreak + field.key + ': ' + field.value;
+
+  if hasError then
+    result := result + sLineBreak + errorMessage;
 end;
 
 procedure THttpResponse.saveToStream(destination: TStream);
