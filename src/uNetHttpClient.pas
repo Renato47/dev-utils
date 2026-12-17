@@ -5,7 +5,8 @@ interface
 uses
   System.Net.URLClient, //clear warning in THTTPClient.SetContentType
   System.NetConsts, //clear warning in THTTPClient.SetContentType
-  System.Net.HttpClient, System.Net.Mime;
+  System.Net.HttpClient,
+  System.Net.Mime;
 
 type
   TKeyValuePair = record
@@ -108,6 +109,9 @@ type
     function put(url: string; keyValuePairs: TArray<TKeyValuePair>): IHttpResponse; overload;
 
     function patch(url, rawText: string): IHttpResponse;
+
+    function connectionTimeout(milliseconds: integer): IHttpClient;
+    function responseTimeout(milliseconds: integer): IHttpClient;
   end;
 
   THttpRequest = class(TInterfacedObject, IHttpClient)
@@ -167,12 +171,30 @@ type
     function put(url: string; keyValuePairs: TArray<TKeyValuePair>): IHttpResponse; overload;
 
     function patch(url, rawText: string): IHttpResponse;
+
+    function connectionTimeout(milliseconds: integer): IHttpClient;
+    function responseTimeout(milliseconds: integer): IHttpClient;
   end;
 
 implementation
 
 uses
-  System.SysUtils, System.Classes, System.NetEncoding, System.TypInfo;
+
+{$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
+
+  System.Rtti,
+  Winapi.WinHttp,
+
+{$ENDIF}
+
+  System.SysUtils,
+  System.Classes,
+  System.NetEncoding,
+  System.TypInfo;
+
+const
+  defaultConnectionTimeout = 10000;
+  defaultResponseTimeout = 30000;
 
 function headerIndex(const headers: TNameValueArray; const key: string): integer;
 var
@@ -273,11 +295,106 @@ begin
     end;
 end;
 
+{$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
+
+//No Seattle a RTL nao expoe os timeouts. A sessao pertence ao TWinHTTPClient.
+//Localizar por nome evita depender do deslocamento do campo privado na memoria.
+procedure setSessionTimeout(client: THttpClient; option: cardinal; milliseconds: integer);
+var
+  context: TRttiContext;
+  field: TRttiField;
+  session: HINTERNET;
+begin
+  context := TRttiContext.Create;
+
+  try
+    field := context.getType(client.classType).getField('FWSession');
+
+    if not assigned(field) or not assigned(field.fieldType) or (field.fieldType.typeKind <> tkPointer) then
+      raise ENotSupportedException.Create('Sessao WinHTTP indisponivel para configurar o timeout.');
+
+    session := field.getValue(client).asType<Pointer>;
+
+    if session = nil then
+      raise EInvalidOpException.Create('Sessao WinHTTP nao inicializada.');
+
+    if not WinHttpSetOption(session, option, @milliseconds, sizeOf(milliseconds)) then
+      raiseLastOSError;
+
+    //O WinHTTP separa a espera pelos cabecalhos da espera por dados.
+    if option = WINHTTP_OPTION_RECEIVE_TIMEOUT then
+      if not WinHttpSetOption(
+        session,
+        WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
+        @milliseconds,
+        sizeOf(milliseconds)
+        )
+      then
+        raiseLastOSError;
+  finally
+    context.free;
+  end;
+end;
+
+{$ENDIF}
+
+function THttpRequest.connectionTimeout(milliseconds: integer): IHttpClient;
+begin
+  if milliseconds <= 0 then
+    raise EArgumentOutOfRangeException.Create('O timeout de conexao deve ser positivo.');
+
+{$IF CompilerVersion >= 34.0}
+
+  fRequest.connectionTimeout := milliseconds;
+
+{$ELSEIF Defined(MSWINDOWS)}
+
+  setSessionTimeout(fRequest, WINHTTP_OPTION_CONNECT_TIMEOUT, milliseconds);
+
+{$ELSE}
+
+  raise ENotSupportedException.Create('Timeout de conexao indisponivel nesta RTL.');
+
+{$IFEND}
+
+  result := self;
+end;
+
+function THttpRequest.responseTimeout(milliseconds: integer): IHttpClient;
+begin
+  if milliseconds <= 0 then
+    raise EArgumentOutOfRangeException.Create('O timeout de resposta deve ser positivo.');
+
+{$IF CompilerVersion >= 34.0}
+
+  fRequest.responseTimeout := milliseconds;
+
+{$ELSEIF Defined(MSWINDOWS)}
+
+  setSessionTimeout(fRequest, WINHTTP_OPTION_RECEIVE_TIMEOUT, milliseconds);
+
+{$ELSE}
+
+  raise ENotSupportedException.Create('Timeout de resposta indisponivel nesta RTL.');
+
+{$IFEND}
+
+  result := self;
+end;
+
 constructor THttpRequest.Create;
 begin
   fRequest := THttpClient.Create;
 
   fRequest.AcceptCharSet := 'utf-8';
+
+{$IF Defined(MSWINDOWS) or (CompilerVersion >= 34.0)}
+
+  connectionTimeout(defaultConnectionTimeout);
+  responseTimeout(defaultResponseTimeout);
+
+{$ENDIF}
+
 end;
 
 destructor THttpRequest.Destroy;
