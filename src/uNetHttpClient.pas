@@ -6,7 +6,8 @@ uses
   System.Net.URLClient, //clear warning in THTTPClient.SetContentType
   System.NetConsts, //clear warning in THTTPClient.SetContentType
   System.Net.HttpClient,
-  System.Net.Mime;
+  System.Net.Mime,
+  System.Classes;
 
 type
   TKeyValuePair = record
@@ -99,8 +100,10 @@ type
     fExceptionClass: string;
 
     fResponse: System.Net.HttpClient.IHttpResponse;
+    fResponseStream: TMemoryStream;
     function readText: string;
   public
+    destructor Destroy; override;
     constructor Create(response: System.Net.HttpClient.IHttpResponse; info: string);
 
     function requestInfo: string;
@@ -126,6 +129,8 @@ type
   end;
 
   IHttpClient = interface
+    function baseUrl(const value: string): IHttpClient;
+
     function setHeader(const key, value: string): IHttpClient;
     function removeHeader(const key: string): IHttpClient;
 
@@ -162,11 +167,14 @@ type
     TRequestKind = (rkGet, rkDelete, rkDeleteJson, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson,
       rkPutForm, rkPatch);
   private
+    fBaseUrl: string;
     fRequest: THttpClient;
 
     fCommonHeaders: System.Net.URLClient.TNameValueArray;
     fHeaders: System.Net.URLClient.TNameValueArray;
     fApiKeyNames: TNameValueArray;
+
+    function resolveUrl(const url: string): string;
 
     function setCredential(const headerName, value: string; common: boolean): IHttpClient;
 
@@ -195,6 +203,8 @@ type
     destructor Destroy; override;
 
     class function New: IHttpClient;
+
+    function baseUrl(const value: string): IHttpClient;
 
     function setHeader(const key, value: string): IHttpClient;
     function removeHeader(const key: string): IHttpClient;
@@ -245,7 +255,6 @@ uses
 {$ENDIF}
 
   System.SysUtils,
-  System.Classes,
   System.NetEncoding,
   System.TypInfo;
 
@@ -467,6 +476,142 @@ begin
 {$IFEND}
 
   result := self;
+end;
+
+function httpUri(const value: string): TURI;
+var
+  authority, port: string;
+  i, portNumber: integer;
+  digit: char;
+begin
+  if not(value.startsWith('http://', true) or value.startsWith('https://', true))
+    or value.contains('\')
+  then
+    raise EArgumentException.Create('URL HTTP invalida');
+
+  authority := copy(value, pos('://', value) + 3, maxInt);
+
+  i := 1;
+  while (i <= length(authority)) and not charInSet(authority[i], ['/', '?', '#']) do
+    inc(i);
+
+  setLength(authority, i - 1);
+
+  if (authority = '') or authority.contains('@') or authority.contains('%') then
+    raise EArgumentException.Create('Host HTTP invalido');
+
+  i := authority.lastIndexOf(':');
+
+  if i > authority.lastIndexOf(']') then begin
+    port := authority.substring(i + 1);
+
+    for digit in port do
+      if not charInSet(digit, ['0' .. '9']) then
+        raise EArgumentException.Create('Porta HTTP invalida');
+
+    if (i = 0)
+      or (port = '')
+      or not tryStrToInt(port, portNumber)
+      or (portNumber < 1)
+      or (portNumber > 65535)
+    then
+      raise EArgumentException.Create('Porta HTTP invalida');
+  end;
+
+  result := TURI.Create(value);
+
+  if result.host = '' then
+    raise EArgumentException.Create('Host HTTP invalido');
+end;
+
+function sameOrigin(const a, b: TURI): boolean;
+begin
+  result := sameText(a.scheme, b.scheme) and sameText(a.host, b.host) and (a.port = b.port);
+end;
+
+procedure validateUrlCharacters(const value: string);
+var
+  c: char;
+begin
+  for c in value do
+    if (c <= ' ') or (c = '\') or (c = #127) then
+      raise EArgumentException.Create('Caractere invalido na URL');
+end;
+
+function THttpRequest.baseUrl(const value: string): IHttpClient;
+var
+  normalized: string;
+  uri: TURI;
+begin
+  normalized := value.trim;
+
+  if normalized <> '' then begin
+    validateUrlCharacters(normalized);
+
+    if normalized.contains('?') or normalized.contains('#') then
+      raise EArgumentException.Create('URL base nao aceita parametros ou fragmentos');
+
+    uri := httpUri(normalized);
+    normalized := normalized.trimRight(['/']);
+  end;
+
+  if (fBaseUrl <> '') and ((normalized = '') or not sameOrigin(TURI.Create(fBaseUrl), uri)) then begin
+    clearHeaders;
+    clearCommonHeaders;
+  end;
+
+  fBaseUrl := normalized;
+  fRequest.handleRedirects := fBaseUrl = '';
+  result := self;
+end;
+
+function THttpRequest.resolveUrl(const url: string): string;
+var
+  i: integer;
+begin
+  if fBaseUrl = '' then
+    exit(url);
+
+  validateUrlCharacters(url);
+
+  if url.startsWith('//') then
+    raise EArgumentException.Create('URL sem protocolo nao permitida');
+
+  for i := 1 to length(url) do
+    case url[i] of
+      '/', '?', '#': break;
+
+      ':':
+        begin
+          if not sameOrigin(TURI.Create(fBaseUrl), httpUri(url)) then
+            raise EArgumentException.Create('URL fora da origem configurada');
+
+          exit(url);
+        end;
+    end;
+
+  result := fBaseUrl;
+
+  if (url <> '') and not charInSet(url[1], ['/', '?', '#']) then
+    result := result + '/';
+
+  result := result + url;
+end;
+
+//Seattle can follow HTTP 308 despite HandleRedirects=False. The RTL resets
+//the response stream before replaying the request, even for an empty body.
+type
+  TSingleRequestStream = class(TMemoryStream)
+  protected
+    procedure SetSize(const newSize: int64); override;
+  end;
+
+procedure TSingleRequestStream.SetSize(const newSize: int64);
+begin
+  if newSize = 0 then
+    raise ENetHTTPRequestException.Create('Reenvio automatico bloqueado pela URL base');
+
+  inherited SetSize(newSize);
 end;
 
 function THttpRequest.responseTimeout(milliseconds: integer): IHttpClient;
@@ -751,16 +896,21 @@ var
   multipart: TMultipartFormData;
   code: integer;
   response: System.Net.HttpClient.IHttpResponse;
-  content, info, requestUrl: string;
+  content, info, resolvedUrl, requestUrl: string;
+  responseStream: TSingleRequestStream;
+  wrapper: THttpResponse;
 begin
+  responseStream := nil;
   stream := nil;
 
   try
     headers := buildHeaders(kind);
 
-    requestUrl := url;
+    resolvedUrl := resolveUrl(url);
+    requestUrl := resolvedUrl;
+
     if kind = rkGet then
-      requestUrl := appendQuery(url, queryParams);
+      requestUrl := appendQuery(resolvedUrl, queryParams);
 
     case kind of
       rkPostForm: content := queryParams.getContent;
@@ -798,7 +948,10 @@ begin
 
 {$ENDIF}
 
-      response := fRequest.execute(request, nil, headers);
+      if fBaseUrl <> '' then
+        responseStream := TSingleRequestStream.Create;
+
+      response := fRequest.execute(request, responseStream, headers);
     except
       on err: Exception do begin
 
@@ -815,19 +968,24 @@ begin
         if not((err is ENetException) or (err is EOSError) or (err is EAbort)) then
           raise;
 
-        exit(transportFailure(err, code, url));
+        exit(transportFailure(err, code, resolvedUrl));
       end;
     end;
 
     try
-      info := generateRequestInfo(methods[kind], url, content, headers, queryParams, formData);
+      info := generateRequestInfo(methods[kind], resolvedUrl, content, headers, queryParams, formData);
     except
       on err: Exception do
         info := methods[kind] + ' - diagnostico indisponivel (' + err.className + ')';
     end;
 
-    result := THttpResponse.Create(response, info);
+    wrapper := THttpResponse.Create(response, info);
+    result := wrapper;
+    wrapper.fResponseStream := responseStream;
+    responseStream := nil;
   finally
+    response := nil;
+    responseStream.free;
     request := nil;
     clearHeaders;
     stream.free;
@@ -892,6 +1050,14 @@ end;
 function THttpRequest.put(url, rawText: string): IHttpResponse;
 begin
   result := executeRequest(rkPutJson, url, rawText);
+end;
+
+destructor THttpResponse.Destroy;
+begin
+  fResponse := nil;
+  fResponseStream.free;
+
+  inherited;
 end;
 
 constructor THttpResponse.Create(response: System.Net.HttpClient.IHttpResponse; info: string);
