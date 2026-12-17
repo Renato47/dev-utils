@@ -133,7 +133,9 @@ type
     function removeCommonHeader(const key: string): IHttpClient;
     function clearCommonHeaders: IHttpClient;
 
-    function basicAuthentication(username, password: string): IHttpClient;
+    function basicAuthentication(const username, password: string; common: boolean): IHttpClient;
+    function bearerAuthentication(const token: string; common: boolean = true): IHttpClient;
+    function apiKey(const headerName, value: string; common: boolean = true): IHttpClient;
 
     function delete(url: string): IHttpResponse; overload;
     function delete(url, rawText: string): IHttpResponse; overload;
@@ -164,6 +166,9 @@ type
 
     fCommonHeaders: System.Net.URLClient.TNameValueArray;
     fHeaders: System.Net.URLClient.TNameValueArray;
+    fApiKeyNames: TNameValueArray;
+
+    function setCredential(const headerName, value: string; common: boolean): IHttpClient;
 
     function executeRequest(
       kind: TRequestKind;
@@ -198,7 +203,9 @@ type
     function removeCommonHeader(const key: string): IHttpClient;
     function clearCommonHeaders: IHttpClient;
 
-    function basicAuthentication(username, password: string): IHttpClient;
+    function basicAuthentication(const username, password: string; common: boolean): IHttpClient;
+    function bearerAuthentication(const token: string; common: boolean = true): IHttpClient;
+    function apiKey(const headerName, value: string; common: boolean = true): IHttpClient;
 
     function delete(url: string): IHttpResponse; overload;
     function delete(url, rawText: string): IHttpResponse; overload;
@@ -316,9 +323,61 @@ begin
   result := self;
 end;
 
-function THttpRequest.basicAuthentication(username, password: string): IHttpClient;
+function THttpRequest.setCredential(const headerName, value: string; common: boolean): IHttpClient;
 begin
-  result := self.setHeader('Authorization', 'Basic ' + TNetEncoding.Base64.encode(username + ':' + password));
+  if common then
+    result := setCommonHeader(headerName, value)
+  else
+    result := setHeader(headerName, value);
+end;
+
+function THttpRequest.basicAuthentication(const username, password: string; common: boolean): IHttpClient;
+var
+  encoder: TBase64Encoding;
+begin
+  encoder := TBase64Encoding.Create(0);
+  try
+    result := setCredential('Authorization', 'Basic ' + encoder.encode(username + ':' + password), common);
+  finally
+    encoder.free;
+  end;
+end;
+
+procedure validateCredential(const value: string);
+var
+  ch: char;
+begin
+  if value.trim.isEmpty then
+    raise EArgumentException.Create('Credencial HTTP vazia.');
+
+  for ch in value do
+    if (ord(ch) < 32) or (ord(ch) = 127) then
+      raise EArgumentException.Create('Caractere de controle na credencial HTTP.');
+end;
+
+function THttpRequest.bearerAuthentication(const token: string; common: boolean): IHttpClient;
+begin
+  validateCredential(token);
+  result := setCredential('Authorization', 'Bearer ' + token.trim, common);
+end;
+
+function THttpRequest.apiKey(const headerName, value: string; common: boolean): IHttpClient;
+var
+  ch: char;
+begin
+  if headerName.isEmpty then
+    raise EArgumentException.Create('Nome do header da chave de API vazio.');
+
+  for ch in headerName do
+    if not charInSet(ch, ['a' .. 'z', 'A' .. 'Z', '0' .. '9', '!', '#', #36, '%', '&', #39,
+        '*', '+', '-', '.', '^', '_', #96, '|', '~'])
+    then
+      raise EArgumentException.Create('Nome do header da chave de API invalido.');
+
+  validateCredential(value);
+
+  putHeader(fApiKeyNames, headerName, '');
+  result := setCredential(headerName, value, common);
 end;
 
 procedure THttpRequest.clearHeaders;
