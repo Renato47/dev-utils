@@ -115,6 +115,17 @@ type
     function headerValue(const name: string): string;
   end;
 
+  THttpMonitorKind = (hmStarted, hmCompleted, hmHttpError, hmTransportError, hmException);
+
+  THttpMonitorEvent = record
+    requestId: integer;
+    kind: THttpMonitorKind;
+    request: THttpRequestInfo;
+    response: THttpResponseInfo;
+  end;
+
+  THttpMonitorHandler = reference to procedure(const event: THttpMonitorEvent);
+
   IHttpResponse = interface
     function requestInfo: string;
     function requestDetails: THttpRequestInfo;
@@ -226,6 +237,8 @@ type
 
     function connectionTimeout(milliseconds: integer): IHttpClient;
     function responseTimeout(milliseconds: integer): IHttpClient;
+
+    function onMonitor(const handler: THttpMonitorHandler): IHttpClient;
   end;
 
   THttpRequest = class(TInterfacedObject, IHttpClient)
@@ -233,6 +246,9 @@ type
     TRequestKind = (rkGet, rkDelete, rkDeleteJson, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson,
       rkPutForm, rkPatch, rkPostStream, rkPutStream);
   private
+    fMonitor: THttpMonitorHandler;
+    fNotifying: boolean;
+
     fBaseUrl: string;
     fRequest: THttpClient;
 
@@ -302,6 +318,8 @@ type
 
     function connectionTimeout(milliseconds: integer): IHttpClient;
     function responseTimeout(milliseconds: integer): IHttpClient;
+
+    function onMonitor(const handler: THttpMonitorHandler): IHttpClient;
   end;
 
 implementation
@@ -321,6 +339,7 @@ uses
 {$ENDIF}
 {$ENDIF}
 
+  System.SyncObjs,
   System.Diagnostics,
   System.StrUtils,
   System.SysUtils,
@@ -916,6 +935,44 @@ begin
   failure.fExceptionClass := err.className;
 end;
 
+var
+  nextHttpRequestId: integer;
+
+function THttpRequest.onMonitor(const handler: THttpMonitorHandler): IHttpClient;
+begin
+  fMonitor := handler;
+  result := self;
+end;
+
+function monitorOrigin(const url: string): string;
+var
+  uri: TURI;
+  ch: char;
+begin
+  result := '';
+
+  try
+    uri := TURI.Create(url);
+
+    if (uri.host = '') or not(sameText(uri.scheme, 'http') or sameText(uri.scheme, 'https')) then
+      exit;
+
+    for ch in uri.host do
+      if not charInSet(ch, ['a' .. 'z', 'A' .. 'Z', '0' .. '9', '.', '-', ':', '[', ']']) then
+        exit;
+
+    result := uri.scheme + '://' + uri.host;
+
+    if ((uri.port <> 80) or not sameText(uri.scheme, 'http'))
+      and ((uri.port <> 443) or not sameText(uri.scheme, 'https'))
+    then
+      result := result + ':' + intToStr(uri.port);
+  except
+    on Exception do
+      result := '';
+  end;
+end;
+
 function THttpRequest.executeRequest(
   kind: TRequestKind;
   const url: string;
@@ -943,6 +1000,74 @@ var
   details: THttpRequestInfo;
   timer: TStopwatch;
   finishedAt: TDateTime;
+
+  handler: THttpMonitorHandler;
+  requestId: integer;
+  started: boolean;
+
+  procedure notify(kind: THttpMonitorKind; const reply: IHttpResponse; failure: Exception = nil);
+  var
+    event: THttpMonitorEvent;
+  begin
+    try
+      event := default (THttpMonitorEvent);
+      event.requestId := requestId;
+      event.kind := kind;
+
+      event.request := details;
+      event.request.headers := copy(details.headers, 0, length(details.headers));
+      event.request.fields := copy(details.fields, 0, length(details.fields));
+
+      if assigned(reply) then begin
+        event.response.hasResponse := reply.hasResponse;
+        event.response.statusCode := reply.statusCode;
+        event.response.success := reply.success;
+        event.response.httpError := kind = hmHttpError;
+        event.response.hasError := reply.hasError;
+        event.response.errorType := reply.errorType;
+        event.response.errorCode := reply.errorCode;
+        event.response.exceptionClass := reply.exceptionClass;
+        event.response.contentLength := reply.contentLength;
+        event.response.hasContent := reply.hasContent;
+        event.response.isJson := reply.isJson;
+        event.response.isText := reply.isText;
+
+        if event.response.hasContent then begin
+          if event.response.isText then
+            event.response.bodyKind := hbText
+          else
+            event.response.bodyKind := hbBinary;
+        end;
+
+        event.response.declaredContentLength := -1;
+        event.response.finishedAt := finishedAt;
+        event.response.durationMs := details.durationMs;
+
+        try
+          event.response := reply.responseDetails;
+        except
+          //Keep metadata if the response body cannot be decoded.
+          on Exception do;
+        end;
+      end
+      else if assigned(failure) then begin
+        event.response.hasError := true;
+        event.response.errorType := heUnknown;
+        event.response.exceptionClass := failure.className;
+        event.response.durationMs := details.durationMs;
+        event.response.finishedAt := now;
+      end;
+
+      fNotifying := true;
+      try
+        handler(event);
+      finally
+        fNotifying := false;
+      end;
+    except
+      on Exception do;
+    end;
+  end;
 
   procedure captureRequest;
   var
@@ -996,142 +1121,183 @@ var
     details.contentType := details.headerValue('Content-Type');
   end;
 
-begin
-  multipart := nil;
-  responseStream := nil;
-  stream := nil;
-  originalPosition := -1;
+  function performRequest: IHttpResponse;
+  begin
+    multipart := nil;
+    responseStream := nil;
+    stream := nil;
+    originalPosition := -1;
 
-  try
-    headers := buildHeaders(kind);
+    try
+      headers := buildHeaders(kind);
 
-    if kind in [rkPostStream, rkPutStream] then begin
-      if source = nil then
-        raise EArgumentNilException.Create('source');
+      if kind in [rkPostStream, rkPutStream] then begin
+        if source = nil then
+          raise EArgumentNilException.Create('source');
 
-      if mediaType.contains(#13) or mediaType.contains(#10) then
-        raise EArgumentException.Create('Content-Type invalido');
+        if mediaType.contains(#13) or mediaType.contains(#10) then
+          raise EArgumentException.Create('Content-Type invalido');
 
-      if mediaType.trim <> '' then
-        putHeader(headers, 'Content-Type', mediaType.trim)
-      else if headerIndex(headers, 'Content-Type') < 0 then
-        putHeader(headers, 'Content-Type', 'application/octet-stream');
+        if mediaType.trim <> '' then
+          putHeader(headers, 'Content-Type', mediaType.trim)
+        else if headerIndex(headers, 'Content-Type') < 0 then
+          putHeader(headers, 'Content-Type', 'application/octet-stream');
 
-      originalPosition := source.position;
+        originalPosition := source.position;
 
-      if originalPosition < 0 then
-        raise EStreamError.Create('Stream sem suporte a posicionamento');
+        if originalPosition < 0 then
+          raise EStreamError.Create('Stream sem suporte a posicionamento');
 
-      source.position := 0;
+        source.position := 0;
 
-      if (source.position <> 0) or (source.size < 0) then
-        raise EStreamError.Create('Stream sem suporte a posicionamento');
+        if (source.position <> 0) or (source.size < 0) then
+          raise EStreamError.Create('Stream sem suporte a posicionamento');
 
 {$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
 
-      if source.size > high(cardinal) then
-        raise EStreamError.Create('Arquivo excede o limite de envio do WinHTTP');
+        if source.size > high(cardinal) then
+          raise EStreamError.Create('Arquivo excede o limite de envio do WinHTTP');
 
 {$ENDIF}
 
-    end;
+      end;
 
-    resolvedUrl := resolveUrl(url);
-    requestUrl := resolvedUrl;
+      resolvedUrl := resolveUrl(url);
+      requestUrl := resolvedUrl;
 
-    if kind = rkGet then
-      requestUrl := appendQuery(resolvedUrl, queryParams);
+      if kind = rkGet then
+        requestUrl := appendQuery(resolvedUrl, queryParams);
 
-    case kind of
-      rkPostForm: content := queryParams.getContent;
+      case kind of
+        rkPostForm: content := queryParams.getContent;
 
-      rkPutForm: content := formContent(pairs);
+        rkPutForm: content := formContent(pairs);
 
-      else content := rawText;
-    end;
+        else content := rawText;
+      end;
 
-    if kind in [rkDeleteJson, rkPostJson, rkPostForm, rkPutJson, rkPutForm, rkPatch] then
-      stream := TStringStream.Create(content, TEncoding.UTF8);
+      if kind in [rkDeleteJson, rkPostJson, rkPostForm, rkPutJson, rkPutForm, rkPatch] then
+        stream := TStringStream.Create(content, TEncoding.UTF8);
 
-    if kind = rkPostMultipart then
-      multipart := formData.getMultipartObj;
+      if kind = rkPostMultipart then
+        multipart := formData.getMultipartObj;
 
-    captureRequest;
-    details.startedAt := now;
-    timer := TStopwatch.StartNew;
+      captureRequest;
+      details.startedAt := now;
 
-    try
+      if assigned(handler) then begin
+        started := true;
+        notify(hmStarted, nil);
+      end;
+
+      timer := TStopwatch.StartNew;
+
+      try
 
 {$IFDEF MSWINDOWS}
 
-      setLastError(0);
+        setLastError(0);
 
 {$ENDIF}
 
-      request := fRequest.getRequest(methods[kind], requestUrl);
+        request := fRequest.getRequest(methods[kind], requestUrl);
 
-      if kind = rkPostMultipart then begin
-        request.sourceStream := multipart.stream;
-        request.sourceStream.position := 0;
-        request.addHeader('Content-Type', multipart.MimeTypeHeader);
-      end
-      else if source <> nil then
-        request.sourceStream := source
-      else
-        request.sourceStream := stream;
+        if kind = rkPostMultipart then begin
+          request.sourceStream := multipart.stream;
+          request.sourceStream.position := 0;
+          request.addHeader('Content-Type', multipart.MimeTypeHeader);
+        end
+        else if source <> nil then
+          request.sourceStream := source
+        else
+          request.sourceStream := stream;
 
 {$IFDEF MSWINDOWS}
 
-      setLastError(0);
+        setLastError(0);
 
 {$ENDIF}
 
-      if fBaseUrl <> '' then
-        responseStream := TSingleRequestStream.Create;
+        if fBaseUrl <> '' then
+          responseStream := TSingleRequestStream.Create;
 
-      response := fRequest.execute(request, responseStream, headers);
-    except
-      on err: Exception do begin
+        response := fRequest.execute(request, responseStream, headers);
+      except
+        on err: Exception do begin
 
 {$IFDEF MSWINDOWS}
 
-        code := getLastError;
+          code := getLastError;
 
 {$ELSE}
 
-        code := 0;
+          code := 0;
 
 {$ENDIF}
 
-        if not((err is ENetException) or (err is EOSError) or (err is EAbort)) then
-          raise;
+          if not((err is ENetException) or (err is EOSError) or (err is EAbort)) then
+            raise;
 
-        details.durationMs := timer.elapsedMilliseconds;
-        exit(transportFailure(err, code, details));
+          details.durationMs := timer.elapsedMilliseconds;
+          finishedAt := now;
+          exit(transportFailure(err, code, details));
+        end;
       end;
+
+      details.durationMs := timer.elapsedMilliseconds;
+      finishedAt := now;
+
+      wrapper := THttpResponse.Create(response, '');
+      result := wrapper;
+
+      wrapper.fRequestDetails := details;
+      wrapper.fResponseInfo.finishedAt := finishedAt;
+      wrapper.fResponseStream := responseStream;
+
+      responseStream := nil;
+    finally
+      response := nil;
+      responseStream.free;
+      request := nil;
+      clearHeaders;
+      stream.free;
+
+      if originalPosition >= 0 then
+        source.position := originalPosition;
     end;
-
-    details.durationMs := timer.elapsedMilliseconds;
-    finishedAt := now;
-
-    wrapper := THttpResponse.Create(response, '');
-    result := wrapper;
-
-    wrapper.fRequestDetails := details;
-    wrapper.fResponseInfo.finishedAt := finishedAt;
-    wrapper.fResponseStream := responseStream;
-
-    responseStream := nil;
-  finally
-    response := nil;
-    responseStream.free;
-    request := nil;
-    clearHeaders;
-    stream.free;
-
-    if originalPosition >= 0 then
-      source.position := originalPosition;
   end;
+
+begin
+  if fNotifying then
+    raise EInvalidOpException.Create('Requisicao recursiva no monitor HTTP');
+
+  handler := fMonitor;
+
+  if not assigned(handler) then
+    exit(performRequest);
+
+  requestId := TInterlocked.Increment(nextHttpRequestId);
+  started := false;
+
+  try
+    result := performRequest;
+  except
+    on err: Exception do begin
+      if started then begin
+        details.durationMs := timer.elapsedMilliseconds;
+        notify(hmException, nil, err);
+      end;
+
+      raise;
+    end;
+  end;
+
+  if result.hasError then
+    notify(hmTransportError, result)
+  else if (result.statusCode >= 400) and (result.statusCode < 600) then
+    notify(hmHttpError, result)
+  else
+    notify(hmCompleted, result);
 end;
 
 function THttpRequest.get(url: string): IHttpResponse;
