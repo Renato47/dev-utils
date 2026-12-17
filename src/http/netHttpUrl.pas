@@ -115,10 +115,15 @@ function TNetHttpUrl.resolvePath(const url: string): string;
 var
   i: integer;
 begin
-  if fBaseUrl = '' then
-    exit(url);
-
   validateUrlCharacters(url);
+
+  if fBaseUrl = '' then begin
+    if url = '' then
+      raise EArgumentException.Create('URL vazia sem URL base.');
+
+    httpUri(url);
+    exit(url);
+  end;
 
   if url.startsWith('//') then
     raise EArgumentException.Create('URL sem protocolo nao permitida');
@@ -159,6 +164,7 @@ begin
   if query = '' then
     exit;
 
+  validateUrlCharacters(query);
   query := query.replace('+', '%20').replace('*', '%2A').replace('%7E', '~');
 
   index := pos('#', url);

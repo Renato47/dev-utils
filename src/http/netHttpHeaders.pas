@@ -62,10 +62,39 @@ begin
   result := headers[index].value;
 end;
 
+procedure validateHeaderName(const name: string);
+var
+  ch: char;
+begin
+  if name.isEmpty then
+    raise EArgumentException.Create('Nome do header HTTP vazio.');
+
+  for ch in name do
+    if not charInSet(ch, ['a' .. 'z', 'A' .. 'Z', '0' .. '9', '!', '#', #36, '%', '&', #39,
+        '*', '+', '-', '.', '^', '_', #96, '|', '~'])
+    then
+      raise EArgumentException.Create('Nome do header HTTP invalido.');
+end;
+
+procedure validateHeaderValue(const value: string);
+var
+  ch: char;
+begin
+  for ch in value do
+    if ((ord(ch) < 32) and (ch <> #9)) or (ord(ch) = 127) then
+      raise EArgumentException.Create('Caractere de controle no valor do header HTTP.');
+end;
+
 class procedure TNetHttpHeaders.putHeader(var headers: TNameValueArray; const key, value: string);
 var
   index: integer;
 begin
+  validateHeaderName(key);
+  validateHeaderValue(value);
+
+  if sameText(key, 'Content-Length') or sameText(key, 'Transfer-Encoding') then
+    raise EArgumentException.Create('Header gerenciado pelo transporte HTTP.');
+
   index := TNetHttpHeaders.indexOf(headers, key);
 
   if index < 0 then begin
@@ -103,11 +132,13 @@ end;
 
 procedure TNetHttpHeaders.removeHeader(const key: string);
 begin
+  validateHeaderName(key);
   dropHeader(fHeaders, key);
 end;
 
 procedure TNetHttpHeaders.removeCommonHeader(const key: string);
 begin
+  validateHeaderName(key);
   dropHeader(fCommonHeaders, key);
 end;
 
@@ -128,6 +159,12 @@ procedure TNetHttpHeaders.basicAuthentication(const username, password: string; 
 var
   encoder: TBase64Encoding;
 begin
+  if username.contains(':') then
+    raise EArgumentException.Create('Usuario Basic nao pode conter dois-pontos.');
+
+  validateHeaderValue(username);
+  validateHeaderValue(password);
+
   encoder := TBase64Encoding.Create(0);
   try
     setCredential('Authorization', 'Basic ' + encoder.encode(username + ':' + password), common);
@@ -155,18 +192,7 @@ begin
 end;
 
 procedure TNetHttpHeaders.apiKey(const headerName, value: string; common: boolean);
-var
-  ch: char;
 begin
-  if headerName.isEmpty then
-    raise EArgumentException.Create('Nome do header da chave de API vazio.');
-
-  for ch in headerName do
-    if not charInSet(ch, ['a' .. 'z', 'A' .. 'Z', '0' .. '9', '!', '#', #36, '%', '&', #39,
-        '*', '+', '-', '.', '^', '_', #96, '|', '~'])
-    then
-      raise EArgumentException.Create('Nome do header da chave de API invalido.');
-
   validateCredential(value);
 
   setCredential(headerName, value, common);
@@ -193,16 +219,17 @@ end;
 function TNetHttpHeaders.buildMultipart: TNameValueArray;
 begin
   result := build;
+
   //The multipart stream supplies its own boundary.
   dropHeader(result, 'Content-Type');
 end;
 
 function TNetHttpHeaders.buildStream(const mediaType: string): TNameValueArray;
 begin
-  if mediaType.contains(#13) or mediaType.contains(#10) then
-    raise EArgumentException.Create('Content-Type invalido');
+  validateHeaderValue(mediaType);
 
   result := build('application/octet-stream');
+
   if mediaType.trim <> '' then
     putHeader(result, 'Content-Type', mediaType.trim);
 end;

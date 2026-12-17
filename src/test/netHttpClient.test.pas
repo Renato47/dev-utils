@@ -11,7 +11,7 @@ uses
   IdHTTPServer, IdCustomHTTPServer, IdContext, netHttpUrl, netHttpClient;
 
 type
-  // Simulates a caller-owned stream failing while its original position is restored.
+  //Simulates a caller-owned stream failing while its original position is restored.
   TFailingStream = class(TMemoryStream)
     failRestore: boolean;
     function Seek(const offset: int64; origin: TSeekOrigin): int64; override;
@@ -70,9 +70,9 @@ begin
 end;
 
 procedure TLocalApi.acceptAuth(context: TIdContext; const scheme, data: string;
-      var user, password: string; var handled: boolean);
+  var user, password: string; var handled: boolean);
 begin
-  // Accept arbitrary schemes so the tests can inspect the raw header.
+  //Accept arbitrary schemes so the tests can inspect the raw header.
   handled := true;
 end;
 
@@ -208,7 +208,7 @@ var
       urls.setBaseUrl(value, changed);
       check(false, 'base invalida aceita: ' + value);
     except
-      on EArgumentException do ;
+      on EArgumentException do;
     end;
     check(urls.resolve('items') = 'https://example.test/v1/items', 'base anterior preservada');
   end;
@@ -219,12 +219,12 @@ var
       urls.resolve(value);
       check(false, 'destino invalido aceito: ' + value);
     except
-      on EArgumentException do ;
+      on EArgumentException do;
     end;
   end;
 
 begin
-  urls := default(TNetHttpUrl);
+  urls := default (TNetHttpUrl);
   check(not urls.hasBaseUrl, 'sem URL base');
   urls.setBaseUrl(' https://example.test/v1/// ', changed);
   check(urls.hasBaseUrl and not changed, 'primeira URL base');
@@ -278,7 +278,7 @@ begin
     client.get(other.url + '/blocked');
     check(false, 'origem diferente deveria ser recusada');
   except
-    on EArgumentException do ;
+    on EArgumentException do;
   end;
 
   reply := client.baseUrl(api.url).setHeader('X-Target', other.url + '/blocked').get('redirect');
@@ -300,6 +300,217 @@ begin
     result := copy(buffer.bytes, 0, buffer.size);
   finally
     buffer.free;
+  end;
+end;
+
+procedure expectInvalid(const description: string; const action: TProc);
+begin
+  try
+    action();
+  except
+    on e: EArgumentException do begin
+      check(not e.message.contains('private-value'), 'valor exposto na excecao');
+      exit;
+    end;
+  end;
+  check(false, 'entrada invalida aceita: ' + description);
+end;
+
+procedure testInvalidHeaders(const url: string);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+begin
+  client := THttpRequest.new.baseUrl(url).setCommonHeader('X-Key', 'original');
+  expectInvalid('nome vazio',
+      procedure
+    begin
+      client.setHeader('', 'v');
+    end);
+  expectInvalid('espaco',
+    procedure
+    begin
+      client.setHeader('Bad Name', 'v');
+    end);
+  expectInvalid('dois-pontos',
+    procedure
+    begin
+      client.setCommonHeader('Bad:Name', 'v');
+    end);
+  expectInvalid('nome de API key',
+    procedure
+    begin
+      client.apiKey('Bad' + #10, 'v');
+    end);
+  expectInvalid('CRLF',
+    procedure
+    begin
+      client.setHeader('X-Key', 'private-value' + #13#10 + 'X: y');
+    end);
+  expectInvalid('NUL',
+    procedure
+    begin
+      client.setCommonHeader('X-Key', 'private-value' + #0);
+    end);
+  expectInvalid('DEL',
+    procedure
+    begin
+      client.setHeader('X-Key', #127);
+    end);
+  expectInvalid('remocao',
+    procedure
+    begin
+      client.removeHeader(' ');
+    end);
+  expectInvalid('Content-Length',
+    procedure
+    begin
+      client.setHeader('content-LENGTH', '0');
+    end);
+  expectInvalid('Transfer-Encoding',
+    procedure
+    begin
+      client.setCommonHeader('Transfer-Encoding', 'chunked');
+    end);
+  expectInvalid('Basic',
+    procedure
+    begin
+      client.basicAuthentication('a:b', 'private-value', false);
+    end);
+  expectInvalid('Bearer',
+    procedure
+    begin
+      client.bearerAuthentication('private-value' + #10);
+    end);
+
+  reply := client.setHeader('X-Valid_1', 'a:b').get('headers');
+  check(reply.success and (reply.responseDetails.headerValue('X-Key') = 'original'),
+    'header invalido nao substitui o anterior');
+end;
+
+procedure testInvalidParams(api: TLocalApi);
+var
+  client: IHttpClient;
+  params: IQueryParams;
+  form: IFormData;
+  reply: IHttpResponse;
+  source: TStringStream;
+  events, before: integer;
+  missing: string;
+begin
+  before := api.hits;
+  events := 0;
+  client := THttpRequest.new;
+  client.onMonitor(
+    procedure(const event: THttpMonitorEvent)
+    begin
+      inc(events);
+    end);
+  try
+    expectInvalid('URL vazia',
+      procedure
+      begin
+        client.get('');
+      end);
+    expectInvalid('URL relativa sem base',
+      procedure
+      begin
+        client.get('/items');
+      end);
+    expectInvalid('URL com CRLF',
+      procedure
+      begin
+        client.get(api.url + #13#10);
+      end);
+    client.baseUrl(api.url).setHeader('X-Key', 'once');
+    expectInvalid('POST sem parametros',
+      procedure
+      begin
+        client.post('echo', IQueryParams(nil));
+      end);
+    expectInvalid('POST sem multipart',
+      procedure
+      begin
+        client.post('echo', IFormData(nil));
+      end);
+    expectInvalid('PUT sem chave',
+      procedure
+      begin
+        client.put('echo', ' ', 'v');
+      end);
+    expectInvalid('stream ausente',
+      procedure
+      begin
+        client.postStream('echo', nil);
+      end);
+    expectInvalid('arquivo vazio',
+      procedure
+      begin
+        client.putFile('echo', '');
+      end);
+    source := TStringStream.Create('text');
+    try
+      expectInvalid('tipo do stream',
+        procedure
+        begin
+          client.postStream('echo', source, 'text/plain' + #0);
+        end);
+    finally
+      source.free;
+    end;
+
+    params := TQueryParams.new.add('q', '').add('q', 'a' + #13#10 + 'b');
+    expectInvalid('nome vazio',
+      procedure
+      begin
+        params.add('', 'v');
+      end);
+    expectInvalid('controle na chave',
+      procedure
+      begin
+        params.add('x' + #9, 'v');
+      end);
+    check(params.getContent = 'q=&q=a%0D%0Ab', 'valores vazios e quebras codificadas');
+
+    form := TFormData.new.addField('id', '42');
+    expectInvalid('nome multipart vazio',
+      procedure
+      begin
+        form.addField(' ', 'v');
+      end);
+    expectInvalid('aspas no campo',
+      procedure
+      begin
+        form.addField('x"y', 'v');
+      end);
+    expectInvalid('controle no campo',
+      procedure
+      begin
+        form.addField('x' + #10, 'v');
+      end);
+    expectInvalid('aspas no arquivo',
+      procedure
+      begin
+        form.addFile('file', 'x"y.txt');
+      end);
+    missing := TPath.combine(TPath.getTempPath, TPath.getRandomFileName);
+    try
+      form.addFile('file', missing);
+      check(false, 'arquivo inexistente aceito');
+    except
+      on EFOpenError do;
+    end;
+
+    check((api.hits = before) and (events = 0), 'entrada invalida iniciou requisicao');
+    check(length(form.fields) = 1, 'campos alterados apos falha');
+    reply := client.post('echo', form);
+    check(reply.success and (events = 2) and (reply.requestDetails.headerValue('X-Key') = ''),
+      'reutilizacao depois de falhas de preparo');
+    check(not TEncoding.UTF8.getString(readBytes(reply)).contains(extractFileName(missing)),
+      'arquivo inexistente alterou o multipart');
+    check(client.get('', nil).success, 'GET com URL base e query opcional');
+  finally
+    client.onMonitor(nil);
   end;
 end;
 
@@ -351,7 +562,7 @@ begin
       client.setHeader('X-Key', 'once').putStream('//invalid', source);
       check(false, 'destino invalido aceito no envio de stream');
     except
-      on EArgumentException do ;
+      on EArgumentException do;
     end;
     check(source.position = 3, 'posicao do stream apos falha no preparo');
     check((api.hits = before) and (events = 0), 'preparo invalido sem envio ou eventos');
@@ -413,7 +624,7 @@ begin
   failure := client.get('drop');
   client := nil;
 
-  // Read after releasing the client, before the text cache has been populated.
+  //Read after releasing the client, before the text cache has been populated.
   content := readBytes(reply);
   check(TEncoding.UTF8.getString(content) = '/plain', 'stream independente do cliente');
   check(reply.data = '/plain', 'leitura de texto depois de saveToStream');
@@ -550,7 +761,7 @@ begin
       client.postStream('echo', broken);
       check(false, 'excecao do stream deveria ser propagada');
     except
-      on EStreamError do ;
+      on EStreamError do;
     end;
     verifyPair(hmException);
     check(last.response.exceptionClass = 'EStreamError', 'classe da excecao');
@@ -606,7 +817,7 @@ begin
       client.get('//invalid');
       check(false, 'destino invalido aceito');
     except
-      on EArgumentException do ;
+      on EArgumentException do;
     end;
     check(count = 0, 'falha de preparo nao inicia monitoramento');
 
@@ -631,13 +842,13 @@ begin
     client.connectionTimeout(0);
     check(false, 'timeout de conexao invalido');
   except
-    on EArgumentOutOfRangeException do ;
+    on EArgumentOutOfRangeException do;
   end;
   try
     client.responseTimeout(0);
     check(false, 'timeout de resposta invalido');
   except
-    on EArgumentOutOfRangeException do ;
+    on EArgumentOutOfRangeException do;
   end;
 
   client.onMonitor(
@@ -646,8 +857,8 @@ begin
       last := event;
     end);
 
-  // WinHTTP may check response deadlines in multi-second intervals.
-  // Exercise classification with a long delay, not a wall-clock precision assertion.
+  //WinHTTP may check response deadlines in multi-second intervals.
+  //Exercise classification with a long delay, not a wall-clock precision assertion.
   reply := client.responseTimeout(200).post('slow', '{}');
   check(reply.hasError and not reply.hasResponse and (reply.errorType = heTimeout),
     'timeout de resposta, tipo ' + intToStr(ord(reply.errorType)) + ', codigo ' + intToStr(reply.errorCode));
@@ -667,6 +878,9 @@ begin
   try
     other := TLocalApi.Create;
     try
+      writeln('HTTP validation');
+      testInvalidHeaders(api.url);
+      testInvalidParams(api);
       writeln('HTTP headers');
       testHeaders(api.url);
       testHeaderScope(api.url);

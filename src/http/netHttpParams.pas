@@ -35,10 +35,42 @@ type
 
 function formContent(const pairs: TArray<TKeyValuePair>): string;
 
+procedure validateFilePath(const filePath: string);
+
 implementation
 
 uses
+  System.Classes,
   System.SysUtils;
+
+procedure validateParamName(const name: string);
+var
+  ch: char;
+begin
+  if name.trim.isEmpty then
+    raise EArgumentException.Create('Nome do parametro vazio.');
+
+  for ch in name do
+    if (ord(ch) < 32) or (ord(ch) = 127) then
+      raise EArgumentException.Create('Caractere de controle no nome do parametro.');
+end;
+
+procedure validateMultipartName(const name: string);
+begin
+  validateParamName(name);
+
+  if name.contains('"') or name.contains('\') then
+    raise EArgumentException.Create('Nome multipart invalido.');
+end;
+
+procedure validateFilePath(const filePath: string);
+begin
+  if filePath.trim.isEmpty or filePath.contains(#0) then
+    raise EArgumentException.Create('Caminho de arquivo invalido.');
+
+  if not fileExists(filePath) then
+    raise EFOpenError.CreateFmt('Arquivo de envio nao encontrado.', []);
+end;
 
 procedure appendFormComponent(builder: TStringBuilder; const value: string);
 const
@@ -72,6 +104,8 @@ begin
 
   try
     for pair in pairs do begin
+      validateParamName(pair.key);
+
       if builder.length > 0 then
         builder.append('&');
 
@@ -90,6 +124,8 @@ function TFormData.addField(const fieldName, value: string): IFormData;
 begin
   result := self;
 
+  validateMultipartName(fieldName);
+
   fMultipart.addField(fieldName, value);
 
   setLength(fFields, length(fFields) + 1);
@@ -101,6 +137,10 @@ end;
 function TFormData.addFile(const fieldName, filePath: string): IFormData;
 begin
   result := self;
+
+  validateMultipartName(fieldName);
+  validateMultipartName(extractFileName(filePath));
+  validateFilePath(filePath);
 
   fMultipart.addFile(fieldName, filePath);
 
@@ -140,6 +180,8 @@ end;
 function TQueryParams.add(key, value: string): IQueryParams;
 begin
   result := self;
+
+  validateParamName(key);
 
   setLength(fKeyValuePairs, length(fKeyValuePairs) + 1);
 

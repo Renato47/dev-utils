@@ -306,9 +306,15 @@ var
   multipart: TMultipartFormData;
   i: integer;
 begin
+  if not assigned(formData) then
+    raise EArgumentNilException.Create('formData');
+
   request.headers := fHeaders.buildMultipart;
 
   multipart := formData.getMultipartObj;
+
+  if not assigned(multipart) then
+    raise EArgumentNilException.Create('multipart');
 
   request.body := multipart.stream;
   request.details.bodyKind := hbMultipart;
@@ -339,7 +345,12 @@ begin
       prepareText(request, options.rawText, hbText);
 
     rkPostForm:
-      prepareText(request, options.queryParams.getContent, hbForm);
+      begin
+        if not assigned(options.queryParams) then
+          raise EArgumentNilException.Create('queryParams');
+
+        prepareText(request, options.queryParams.getContent, hbForm);
+      end;
 
     rkPutForm:
       prepareText(request, formContent(options.pairs), hbForm);
@@ -452,6 +463,7 @@ var
   source: TFileStream;
 begin
   try
+    validateFilePath(filePath);
     source := TFileStream.Create(filePath, fmOpenRead or fmShareDenyWrite);
   except
     fHeaders.clearHeaders;
