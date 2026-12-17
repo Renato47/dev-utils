@@ -79,17 +79,27 @@ type
     function errorCode: integer;
     function errorMessage: string;
     function exceptionClass: string;
+
+    function contentType: string;
+    function contentLength: int64;
+    function hasContent: boolean;
+    function isJson: boolean;
+    function isText: boolean;
   end;
 
   THttpResponse = class(TInterfacedObject, IHttpResponse)
   private
     fRequestInfo: string;
+    fData: string;
+    fDataLoaded: boolean;
+    fContentType: string;
     fErrorType: THttpErrorType;
     fErrorCode: integer;
     fErrorMessage: string;
     fExceptionClass: string;
 
     fResponse: System.Net.HttpClient.IHttpResponse;
+    function readText: string;
   public
     constructor Create(response: System.Net.HttpClient.IHttpResponse; info: string);
 
@@ -107,6 +117,12 @@ type
     function errorCode: integer;
     function errorMessage: string;
     function exceptionClass: string;
+
+    function contentType: string;
+    function contentLength: int64;
+    function hasContent: boolean;
+    function isJson: boolean;
+    function isText: boolean;
   end;
 
   IHttpClient = interface
@@ -740,7 +756,15 @@ begin
   fResponse := response;
   fRequestInfo := info;
 
-  if not assigned(response) then begin
+  if assigned(response) then begin
+    fContentType := response.headerValue['Content-Type'];
+
+    if pos(';', fContentType) > 0 then
+      fContentType := copy(fContentType, 1, pos(';', fContentType) - 1);
+
+    fContentType := fContentType.trim.toLower;
+  end
+  else begin
     fErrorType := heUnknown;
     fErrorMessage := info;
   end;
@@ -776,15 +800,139 @@ begin
   result := fExceptionClass;
 end;
 
-function THttpResponse.data: string;
+function THttpResponse.contentType: string;
 begin
-  if fResponse = nil then
-    exit('');
+  result := fContentType;
+end;
 
+function THttpResponse.contentLength: int64;
+begin
+  if not hasResponse or not assigned(fResponse.contentStream) then
+    exit(0);
+
+  result := fResponse.contentStream.size;
+end;
+
+function THttpResponse.hasContent: boolean;
+begin
+  result := contentLength > 0;
+end;
+
+function THttpResponse.isJson: boolean;
+begin
+  result := (fContentType = 'application/json')
+    or (fContentType = 'text/json')
+    or fContentType.endsWith('+json');
+end;
+
+function readPrefix(stream: TStream; limit: integer): TBytes;
+var
+  position: int64;
+begin
+  position := stream.position;
+  try
+    stream.position := 0;
+
+    if stream.size < limit then
+      limit := stream.size;
+
+    setLength(result, limit);
+
+    if limit > 0 then
+      stream.readBuffer(result[0], limit);
+  finally
+    stream.position := position;
+  end;
+end;
+
+function looksLikeText(stream: TStream): boolean;
+var
+  sample: TBytes;
+  encoding: TEncoding;
+  b: byte;
+begin
+  sample := readPrefix(stream, 512);
+  encoding := nil;
+
+  if TEncoding.getBufferEncoding(sample, encoding, TEncoding.UTF8) > 0 then
+    exit(true);
+
+  for b in sample do
+    if b in [0 .. 8, 11, 14 .. 31, 127] then
+      exit(false);
+
+  result := not TEncoding.ASCII.getString(sample).startsWith('%PDF-');
+end;
+
+function THttpResponse.isText: boolean;
+begin
+  if fContentType = '' then
+    exit(hasContent and looksLikeText(fResponse.contentStream));
+
+  result := isJson
+    or fContentType.startsWith('text/')
+    or fContentType.endsWith('+xml')
+    or (fContentType = 'application/xml')
+    or (fContentType = 'application/javascript')
+    or (fContentType = 'application/x-www-form-urlencoded')
+    or (fContentType = 'application/x-ndjson')
+    or (fContentType = 'application/yaml')
+    or (fContentType = 'application/x-yaml');
+end;
+
+function THttpResponse.readText: string;
+var
+  stream: TStream;
+  position: int64;
+  encoding, customEncoding: TEncoding;
+  charset: string;
+  bomSize: integer;
+begin
   result := '';
 
-  if fResponse.headerValue['Content-type'].contains('application/json') then
-    result := fResponse.contentAsString;
+  if not hasContent or not isText then
+    exit;
+
+  stream := fResponse.contentStream;
+  position := stream.position;
+  encoding := nil;
+  customEncoding := nil;
+
+  try
+    bomSize := TEncoding.getBufferEncoding(readPrefix(stream, 3), encoding, TEncoding.UTF8);
+
+    if bomSize = 0 then begin
+      charset := fResponse.contentCharSet.trim([' ', '"', #39]);
+
+      if (charset <> '') and not sameText(charset, 'utf-8') then begin
+        try
+          customEncoding := TEncoding.getEncoding(charset);
+          encoding := customEncoding;
+        except
+          on EEncodingError do
+            encoding := TEncoding.UTF8;
+        end;
+      end;
+    end;
+
+    result := fResponse.contentAsString(encoding);
+
+    if (bomSize > 0) and (result <> '') and (result[1] = #$FEFF) then
+      delete(result, 1, 1);
+  finally
+    customEncoding.free;
+    stream.position := position;
+  end;
+end;
+
+function THttpResponse.data: string;
+begin
+  if not fDataLoaded then begin
+    fData := readText;
+    fDataLoaded := true;
+  end;
+
+  result := fData;
 end;
 
 function THttpResponse.requestInfo: string;
@@ -797,10 +945,10 @@ begin
   if fResponse = nil then
     exit;
 
-  if fResponse.ContentStream = nil then
+  if fResponse.contentStream = nil then
     exit;
 
-  TMemoryStream(fResponse.ContentStream).saveToFile(filePath);
+  TMemoryStream(fResponse.contentStream).saveToFile(filePath);
 end;
 
 function THttpResponse.statusCode: integer;
