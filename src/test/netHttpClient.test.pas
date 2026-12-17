@@ -328,6 +328,55 @@ begin
   verify(client.put('echo', 'q', 'a=b'), 'PUT', 'q=a%3Db', form);
 end;
 
+procedure testRequestCleanup(api: TLocalApi);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+  info: THttpRequestInfo;
+  source: TStringStream;
+  before, events: integer;
+begin
+  events := 0;
+  before := api.hits;
+  client := THttpRequest.new.baseUrl(api.url).apiKey('X-Key', 'common').onMonitor(
+    procedure(const event: THttpMonitorEvent)
+    begin
+      inc(events);
+    end);
+
+  source := TStringStream.Create('sample', TEncoding.UTF8);
+  try
+    source.position := 3;
+    try
+      client.setHeader('X-Key', 'once').putStream('//invalid', source);
+      check(false, 'destino invalido aceito no envio de stream');
+    except
+      on EArgumentException do ;
+    end;
+    check(source.position = 3, 'posicao do stream apos falha no preparo');
+    check((api.hits = before) and (events = 0), 'preparo invalido sem envio ou eventos');
+
+    reply := client.postStream('echo', source);
+    check(reply.success and (reply.responseDetails.headerValue('X-Key') = 'common'),
+      'limpeza de header temporario apos falha no preparo');
+    check((events = 2) and (source.position = 3), 'reutilizacao do stream e do monitor');
+  finally
+    source.free;
+  end;
+
+  reply := client.post('echo', TFormData.new.addField('id', '42'));
+  check(reply.success and (reply.requestDetails.bodyKind = hbMultipart), 'preparo multipart');
+  reply := client.post('echo', '');
+  info := reply.requestDetails;
+  check(reply.success and (info.bodyKind = hbText) and (info.contentLength = 0) and
+    (length(info.fields) = 0), 'texto vazio apos multipart');
+
+  reply := client.get('plain');
+  info := reply.requestDetails;
+  check(reply.success and (info.bodyKind = hbNone) and (info.body = '') and
+    (info.contentLength = 0) and (info.contentType = ''), 'GET sem dados do POST anterior');
+end;
+
 procedure testResponses(const url: string);
 var
   client: IHttpClient;
@@ -626,6 +675,7 @@ begin
       testUrls(api, other);
       writeln('HTTP bodies');
       testBodies(api.url);
+      testRequestCleanup(api);
       writeln('HTTP responses');
       testResponses(api.url);
       testResponseLifetime(api.url);

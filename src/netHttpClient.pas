@@ -54,6 +54,7 @@ const
 
 type
   TQueryParams = netHttpParams.TQueryParams;
+
   TFormData = netHttpParams.TFormData;
 
   THttpResponse = netHttpResponse.THttpResponse;
@@ -62,31 +63,56 @@ type
   private type
     TRequestKind = (rkGet, rkDelete, rkDeleteJson, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson,
       rkPutForm, rkPatch, rkPostStream, rkPutStream);
+
+    TRequestOptions = record
+      kind: TRequestKind;
+      url: string;
+      rawText: string;
+      queryParams: IQueryParams;
+      formData: IFormData;
+      pairs: TArray<TKeyValuePair>;
+      source: TStream;
+      mediaType: string;
+
+      class function new(kind: TRequestKind; const url: string; const rawText: string = ''): TRequestOptions; static;
+    end;
+
+    TPreparedRequest = record
+      url: string;
+      headers: TNameValueArray;
+      details: THttpRequestInfo;
+      body: TStream;
+      ownedBody: TStringStream;
+      originalPosition: int64;
+    end;
   private
     fMonitor: TNetHttpMonitor;
-
     fUrl: TNetHttpUrl;
     fTransport: TNetHttpTransport;
-
     fHeaders: TNetHttpHeaders;
 
-    function sendFile(kind: TRequestKind; const url, filePath, contentType: string): IHttpResponse;
+    procedure prepareText(var request: TPreparedRequest; const content: string; bodyKind: THttpBodyKind);
+    procedure prepareStream(var request: TPreparedRequest; source: TStream; const mediaType: string);
+    procedure prepareMultipart(var request: TPreparedRequest; const formData: IFormData);
+    procedure prepareRequest(const options: TRequestOptions; var request: TPreparedRequest);
 
-    function executeRequest(
+    procedure finishRequest(var request: TPreparedRequest);
+
+    function executeRequest(const options: TRequestOptions): IHttpResponse;
+
+    function sendStream(
       kind: TRequestKind;
       const url: string;
-      const rawText: string = '';
-      const queryParams: IQueryParams = nil;
-      const formData: IFormData = nil;
-      const pairs: TArray<TKeyValuePair> = nil;
-      source: TStream = nil;
-      const mediaType: string = ''
+      source: TStream;
+      const mediaType: string
       ): IHttpResponse;
+
+    function sendFile(kind: TRequestKind; const url, filePath, contentType: string): IHttpResponse;
   public
     constructor Create;
     destructor Destroy; override;
 
-    class function New: IHttpClient;
+    class function new: IHttpClient;
 
     function baseUrl(const value: string): IHttpClient;
 
@@ -222,7 +248,7 @@ begin
   inherited;
 end;
 
-class function THttpRequest.New: IHttpClient;
+class function THttpRequest.new: IHttpClient;
 begin
   result := THttpRequest.Create;
 end;
@@ -233,194 +259,192 @@ begin
   result := self;
 end;
 
-function THttpRequest.executeRequest(
-  kind: TRequestKind;
-  const url: string;
-  const rawText: string;
-  const queryParams: IQueryParams;
-  const formData: IFormData;
-  const pairs: TArray<TKeyValuePair>;
-  source: TStream;
-  const mediaType: string
-  ): IHttpResponse;
+class function THttpRequest.TRequestOptions.new(kind: TRequestKind; const url, rawText: string): TRequestOptions;
+begin
+  result := default (TRequestOptions);
+  result.kind := kind;
+  result.url := url;
+  result.rawText := rawText;
+end;
+
+procedure THttpRequest.prepareText(var request: TPreparedRequest; const content: string; bodyKind: THttpBodyKind);
+begin
+  if bodyKind = hbForm then
+    request.headers := fHeaders.build('application/x-www-form-urlencoded')
+  else
+    request.headers := fHeaders.build('application/json');
+
+  request.ownedBody := TStringStream.Create(content, TEncoding.UTF8);
+  request.body := request.ownedBody;
+  request.details.body := content;
+  request.details.bodyKind := bodyKind;
+end;
+
+procedure THttpRequest.prepareStream(var request: TPreparedRequest; source: TStream; const mediaType: string);
+begin
+  if source = nil then
+    raise EArgumentNilException.Create('source');
+
+  request.headers := fHeaders.buildStream(mediaType);
+  request.body := source;
+  request.originalPosition := source.position;
+
+  if request.originalPosition < 0 then
+    raise EStreamError.Create('Stream sem suporte a posicionamento');
+
+  source.position := 0;
+  fTransport.validateSource(source);
+
+  request.details.bodyKind := hbBinary;
+
+  if source is TFileStream then
+    request.details.fileName := extractFileName(TFileStream(source).fileName);
+end;
+
+procedure THttpRequest.prepareMultipart(var request: TPreparedRequest; const formData: IFormData);
+var
+  multipart: TMultipartFormData;
+  i: integer;
+begin
+  request.headers := fHeaders.buildMultipart;
+
+  multipart := formData.getMultipartObj;
+
+  request.body := multipart.stream;
+  request.details.bodyKind := hbMultipart;
+  request.details.contentType := multipart.mimeTypeHeader;
+  request.details.fields := formData.fields;
+  request.details.fields := copy(request.details.fields, 0, length(request.details.fields));
+
+  for i := 0 to high(request.details.fields) do
+    if request.details.fields[i].fieldType = 'file' then
+      request.details.fields[i].value := extractFileName(request.details.fields[i].value);
+end;
+
+procedure THttpRequest.prepareRequest(const options: TRequestOptions; var request: TPreparedRequest);
 const
   methods: array [TRequestKind] of string = ('GET', 'DELETE', 'DELETE', 'POST', 'POST', 'POST', 'PUT', 'PUT', 'PATCH',
     'POST', 'PUT');
+begin
+  if options.kind in [rkPostStream, rkPutStream] then
+    prepareStream(request, options.source, options.mediaType);
+
+  if options.kind = rkGet then
+    request.url := fUrl.resolve(options.url, options.queryParams)
+  else
+    request.url := fUrl.resolve(options.url);
+
+  case options.kind of
+    rkDeleteJson, rkPostJson, rkPutJson, rkPatch:
+      prepareText(request, options.rawText, hbText);
+
+    rkPostForm:
+      prepareText(request, options.queryParams.getContent, hbForm);
+
+    rkPutForm:
+      prepareText(request, formContent(options.pairs), hbForm);
+
+    rkPostMultipart:
+      prepareMultipart(request, options.formData);
+
+    rkGet, rkDelete:
+      request.headers := fHeaders.build;
+  end;
+
+  request.details.method := methods[options.kind];
+  TNetHttpUrl.splitRequestUrl(request.url, request.details.url, request.details.queryString);
+  request.details.headers := copy(request.headers, 0, length(request.headers));
+
+  if options.kind = rkPostMultipart then
+    TNetHttpHeaders.putHeader(request.details.headers, 'Content-Type', request.details.contentType)
+  else
+    request.details.contentType := request.details.headerValue('Content-Type');
+
+  if assigned(request.body) then
+    request.details.contentLength := request.body.size;
+end;
+
+procedure THttpRequest.finishRequest(var request: TPreparedRequest);
+begin
+  fHeaders.clearHeaders;
+  request.ownedBody.free;
+
+  if request.originalPosition >= 0 then
+    request.body.position := request.originalPosition;
+end;
+
+function THttpRequest.executeRequest(const options: TRequestOptions): IHttpResponse;
 var
-  headers: TNameValueArray;
-  stream: TStringStream;
-  originalPosition: int64;
-  body: TStream;
-  multipart: TMultipartFormData;
-  content, requestUrl: string;
-  details: THttpRequestInfo;
+  request: TPreparedRequest;
+  monitor: THttpMonitorContext;
   timer: TStopwatch;
   finishedAt: TDateTime;
-
-  monitorContext: THttpMonitorContext;
-
-  procedure captureRequest;
-  var
-    i: integer;
-  begin
-    details := default (THttpRequestInfo);
-    details.method := methods[kind];
-    TNetHttpUrl.splitRequestUrl(requestUrl, details.url, details.queryString);
-
-    details.headers := copy(headers, 0, length(headers));
-    details.body := content;
-
-    if stream <> nil then begin
-      details.contentLength := stream.size;
-
-      if kind in [rkPostForm, rkPutForm] then
-        details.bodyKind := hbForm
-      else
-        details.bodyKind := hbText;
-    end
-    else if source <> nil then begin
-      details.bodyKind := hbBinary;
-      details.contentLength := source.size;
-
-      if source is TFileStream then
-        details.fileName := extractFileName(TFileStream(source).fileName);
-    end
-    else if kind = rkPostMultipart then begin
-      TNetHttpHeaders.putHeader(details.headers, 'Content-Type', multipart.MimeTypeHeader);
-
-      details.bodyKind := hbMultipart;
-      details.contentLength := multipart.stream.size;
-      details.fields := formData.fields;
-      details.fields := copy(details.fields, 0, length(details.fields));
-
-      for i := 0 to high(details.fields) do
-        if details.fields[i].fieldType = 'file' then
-          details.fields[i].value := extractFileName(details.fields[i].value);
-    end;
-
-    details.contentType := details.headerValue('Content-Type');
-  end;
-
-  function performRequest: IHttpResponse;
-  begin
-    multipart := nil;
-    stream := nil;
-    originalPosition := -1;
-
-    try
-      case kind of
-        rkDeleteJson, rkPostJson, rkPutJson, rkPatch:
-          headers := fHeaders.build('application/json');
-
-        rkPostForm, rkPutForm:
-          headers := fHeaders.build('application/x-www-form-urlencoded');
-
-        rkPostMultipart:
-          headers := fHeaders.buildMultipart;
-
-        rkPostStream, rkPutStream:
-          begin
-            if source = nil then
-              raise EArgumentNilException.Create('source');
-
-            headers := fHeaders.buildStream(mediaType);
-          end;
-
-        else headers := fHeaders.build;
-      end;
-
-      if kind in [rkPostStream, rkPutStream] then begin
-        originalPosition := source.position;
-
-        if originalPosition < 0 then
-          raise EStreamError.Create('Stream sem suporte a posicionamento');
-
-        source.position := 0;
-
-        fTransport.validateSource(source);
-      end;
-
-      if kind = rkGet then
-        requestUrl := fUrl.resolve(url, queryParams)
-      else
-        requestUrl := fUrl.resolve(url);
-
-      case kind of
-        rkPostForm: content := queryParams.getContent;
-
-        rkPutForm: content := formContent(pairs);
-
-        else content := rawText;
-      end;
-
-      if kind in [rkDeleteJson, rkPostJson, rkPostForm, rkPutJson, rkPutForm, rkPatch] then
-        stream := TStringStream.Create(content, TEncoding.UTF8);
-
-      if kind = rkPostMultipart then
-        multipart := formData.getMultipartObj;
-
-      captureRequest;
-      details.startedAt := now;
-
-      fMonitor.notifyStarted(monitorContext, details);
-
-      timer := TStopwatch.StartNew;
-
-      if multipart <> nil then
-        body := multipart.stream
-      else if source <> nil then
-        body := source
-      else
-        body := stream;
-
-      result := fTransport.execute(requestUrl, headers, body, details, timer, finishedAt);
-    finally
-      fHeaders.clearHeaders;
-      stream.free;
-
-      if originalPosition >= 0 then
-        source.position := originalPosition;
-    end;
-  end;
-
 begin
-  if not fMonitor.prepare(monitorContext) then
-    exit(performRequest);
-
+  fMonitor.prepare(monitor);
+  request := default (TPreparedRequest);
+  request.originalPosition := -1;
   try
-    result := performRequest;
+    try
+      prepareRequest(options, request);
+      request.details.startedAt := now;
+      fMonitor.notifyStarted(monitor, request.details);
+      timer := TStopwatch.StartNew;
+      result := fTransport.execute(request.url, request.headers, request.body, request.details, timer, finishedAt);
+    finally
+      finishRequest(request);
+    end;
   except
     on err: Exception do begin
-      if monitorContext.started then begin
-        details.durationMs := timer.elapsedMilliseconds;
-        fMonitor.notifyException(monitorContext, details, err);
+      if monitor.started then begin
+        request.details.durationMs := timer.elapsedMilliseconds;
+        fMonitor.notifyException(monitor, request.details, err);
       end;
 
       raise;
     end;
   end;
 
-  fMonitor.notifyFinished(monitorContext, details, result, finishedAt);
+  if monitor.started then
+    fMonitor.notifyFinished(monitor, request.details, result, finishedAt);
+end;
+
+function THttpRequest.sendStream(
+  kind: TRequestKind;
+  const url: string;
+  source: TStream;
+  const mediaType: string
+  ): IHttpResponse;
+var
+  options: TRequestOptions;
+begin
+  options := TRequestOptions.new(kind, url);
+  options.source := source;
+  options.mediaType := mediaType;
+  result := executeRequest(options);
 end;
 
 function THttpRequest.get(url: string): IHttpResponse;
 begin
-  result := executeRequest(rkGet, url);
+  result := executeRequest(TRequestOptions.new(rkGet, url));
 end;
 
 function THttpRequest.get(url: string; queryParams: IQueryParams): IHttpResponse;
+var
+  options: TRequestOptions;
 begin
-  result := executeRequest(rkGet, url, '', queryParams);
+  options := TRequestOptions.new(rkGet, url);
+  options.queryParams := queryParams;
+  result := executeRequest(options);
 end;
 
 function THttpRequest.postStream(const url: string; source: TStream; const contentType: string): IHttpResponse;
 begin
-  result := executeRequest(rkPostStream, url, '', nil, nil, nil, source, contentType);
+  result := sendStream(rkPostStream, url, source, contentType);
 end;
 
 function THttpRequest.putStream(const url: string; source: TStream; const contentType: string): IHttpResponse;
 begin
-  result := executeRequest(rkPutStream, url, '', nil, nil, nil, source, contentType);
+  result := sendStream(rkPutStream, url, source, contentType);
 end;
 
 function THttpRequest.sendFile(kind: TRequestKind; const url, filePath, contentType: string): IHttpResponse;
@@ -435,7 +459,7 @@ begin
   end;
 
   try
-    result := executeRequest(kind, url, '', nil, nil, nil, source, contentType);
+    result := sendStream(kind, url, source, contentType);
   finally
     source.free;
   end;
@@ -453,32 +477,40 @@ end;
 
 function THttpRequest.delete(url: string): IHttpResponse;
 begin
-  result := executeRequest(rkDelete, url);
+  result := executeRequest(TRequestOptions.new(rkDelete, url));
 end;
 
 function THttpRequest.delete(url, rawText: string): IHttpResponse;
 begin
-  result := executeRequest(rkDeleteJson, url, rawText);
+  result := executeRequest(TRequestOptions.new(rkDeleteJson, url, rawText));
 end;
 
 function THttpRequest.patch(url, rawText: string): IHttpResponse;
 begin
-  result := executeRequest(rkPatch, url, rawText);
+  result := executeRequest(TRequestOptions.new(rkPatch, url, rawText));
 end;
 
 function THttpRequest.post(url: string; queryParams: IQueryParams): IHttpResponse;
+var
+  options: TRequestOptions;
 begin
-  result := executeRequest(rkPostForm, url, '', queryParams);
+  options := TRequestOptions.new(rkPostForm, url);
+  options.queryParams := queryParams;
+  result := executeRequest(options);
 end;
 
 function THttpRequest.post(url: string; formData: IFormData): IHttpResponse;
+var
+  options: TRequestOptions;
 begin
-  result := executeRequest(rkPostMultipart, url, '', nil, formData);
+  options := TRequestOptions.new(rkPostMultipart, url);
+  options.formData := formData;
+  result := executeRequest(options);
 end;
 
 function THttpRequest.post(url, rawText: string): IHttpResponse;
 begin
-  result := executeRequest(rkPostJson, url, rawText);
+  result := executeRequest(TRequestOptions.new(rkPostJson, url, rawText));
 end;
 
 function THttpRequest.put(url, key, value: string): IHttpResponse;
@@ -492,13 +524,17 @@ begin
 end;
 
 function THttpRequest.put(url: string; keyValuePairs: TArray<TKeyValuePair>): IHttpResponse;
+var
+  options: TRequestOptions;
 begin
-  result := executeRequest(rkPutForm, url, '', nil, nil, keyValuePairs);
+  options := TRequestOptions.new(rkPutForm, url);
+  options.pairs := keyValuePairs;
+  result := executeRequest(options);
 end;
 
 function THttpRequest.put(url, rawText: string): IHttpResponse;
 begin
-  result := executeRequest(rkPutJson, url, rawText);
+  result := executeRequest(TRequestOptions.new(rkPutJson, url, rawText));
 end;
 
 end.
