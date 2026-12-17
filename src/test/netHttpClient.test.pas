@@ -8,7 +8,7 @@ implementation
 
 uses
   System.SysUtils, System.Classes, System.IOUtils, System.SyncObjs,
-  IdHTTPServer, IdCustomHTTPServer, IdContext, uNetHttpClient;
+  IdHTTPServer, IdCustomHTTPServer, IdContext, netHttpClient;
 
 type
   // Simulates a caller-owned stream failing while its original position is restored.
