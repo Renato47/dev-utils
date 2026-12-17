@@ -142,6 +142,7 @@
         <DCCReference Include="..\JsonUtils.pas"/>
         <DCCReference Include="JsonUtils.test.pas"/>
         <DCCReference Include="..\http\netHttpTypes.pas"/>
+        <DCCReference Include="..\http\netHttpParams.pas"/>
         <DCCReference Include="..\netHttpClient.pas"/>
         <BuildConfiguration Include="Release">
             <Key>Cfg_2</Key>

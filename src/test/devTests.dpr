@@ -13,6 +13,7 @@ uses
   JsonUtils in '..\JsonUtils.pas',
   JsonUtils.test in 'JsonUtils.test.pas',
   netHttpTypes in '..\http\netHttpTypes.pas',
+  netHttpParams in '..\http\netHttpParams.pas',
   netHttpClient in '..\netHttpClient.pas';
 
 begin
