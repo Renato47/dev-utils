@@ -84,9 +84,41 @@ type
     heInvalidResponse, heTls, heUnknown
     );
 
+  THttpResponseInfo = record
+    hasResponse: boolean;
+    statusCode: integer;
+    statusText: string;
+    protocolVersion: string;
+    success: boolean;
+    httpError: boolean;
+    headers: TNameValueArray;
+    cookies: TCookiesArray;
+    contentType: string;
+    charset: string;
+    contentEncoding: string;
+    contentLength: int64;
+    declaredContentLength: int64;
+    hasContent: boolean;
+    isJson: boolean;
+    isText: boolean;
+    bodyKind: THttpBodyKind;
+    body: string;
+    finishedAt: TDateTime;
+    durationMs: int64;
+
+    hasError: boolean;
+    errorType: THttpErrorType;
+    errorCode: integer;
+    errorMessage: string;
+    exceptionClass: string;
+
+    function headerValue(const name: string): string;
+  end;
+
   IHttpResponse = interface
     function requestInfo: string;
     function requestDetails: THttpRequestInfo;
+    function responseDetails: THttpResponseInfo;
 
     function statusCode: integer;
     function data: string;
@@ -114,6 +146,7 @@ type
   private
     fRequestInfo: string;
     fRequestDetails: THttpRequestInfo;
+    fResponseInfo: THttpResponseInfo;
     fData: string;
     fDataLoaded: boolean;
     fContentType: string;
@@ -131,6 +164,7 @@ type
 
     function requestInfo: string;
     function requestDetails: THttpRequestInfo;
+    function responseDetails: THttpResponseInfo;
 
     function statusCode: integer;
     function data: string;
@@ -316,7 +350,7 @@ begin
   result := -1;
 end;
 
-function THttpRequestInfo.headerValue(const name: string): string;
+function findHeaderValue(const headers: TNameValueArray; const name: string): string;
 var
   index: integer;
 begin
@@ -326,6 +360,16 @@ begin
     exit('');
 
   result := headers[index].value;
+end;
+
+function THttpRequestInfo.headerValue(const name: string): string;
+begin
+  result := findHeaderValue(headers, name);
+end;
+
+function THttpResponseInfo.headerValue(const name: string): string;
+begin
+  result := findHeaderValue(headers, name);
 end;
 
 procedure putHeader(var headers: TNameValueArray; const key, value: string);
@@ -966,6 +1010,7 @@ var
   wrapper: THttpResponse;
   details: THttpRequestInfo;
   timer: TStopwatch;
+  finishedAt: TDateTime;
 
   procedure captureRequest;
   var
@@ -1027,6 +1072,7 @@ begin
 
   try
     headers := buildHeaders(kind);
+
     if kind in [rkPostStream, rkPutStream] then begin
       if source = nil then
         raise EArgumentNilException.Create('source');
@@ -1134,6 +1180,8 @@ begin
     end;
 
     details.durationMs := timer.elapsedMilliseconds;
+    finishedAt := now;
+
     try
       info := generateRequestInfo(methods[kind], resolvedUrl, content, headers, queryParams, formData);
     except
@@ -1143,8 +1191,11 @@ begin
 
     wrapper := THttpResponse.Create(response, info);
     result := wrapper;
+
     wrapper.fRequestDetails := details;
+    wrapper.fResponseInfo.finishedAt := finishedAt;
     wrapper.fResponseStream := responseStream;
+
     responseStream := nil;
   finally
     response := nil;
@@ -1269,7 +1320,40 @@ begin
   fResponse := response;
   fRequestInfo := info;
 
+  fResponseInfo.finishedAt := now;
+  fResponseInfo.declaredContentLength := -1;
+
   if assigned(response) then begin
+    fResponseInfo.statusCode := response.statusCode;
+    try
+      fResponseInfo.statusText := response.statusText;
+    except
+      on ENetException do
+        fResponseInfo.statusText := '';
+    end;
+
+    try
+      case response.version of
+        THTTPProtocolVersion.HTTP_1_0: fResponseInfo.protocolVersion := 'HTTP/1.0';
+
+        THTTPProtocolVersion.HTTP_1_1: fResponseInfo.protocolVersion := 'HTTP/1.1';
+
+        THTTPProtocolVersion.HTTP_2_0: fResponseInfo.protocolVersion := 'HTTP/2.0';
+      end;
+    except
+      on ENetException do
+        fResponseInfo.protocolVersion := '';
+    end;
+
+    fResponseInfo.headers := response.headers;
+
+    if assigned(response.cookies) then
+      fResponseInfo.cookies := response.cookies.toArray;
+
+    fResponseInfo.charset := response.contentCharSet.trim([' ', '"', #39]);
+    fResponseInfo.contentEncoding := response.contentEncoding;
+    fResponseInfo.declaredContentLength := strToInt64Def(fResponseInfo.headerValue('Content-Length'), -1);
+
     fContentType := response.headerValue['Content-Type'];
 
     if pos(';', fContentType) > 0 then
@@ -1415,7 +1499,7 @@ begin
     bomSize := TEncoding.getBufferEncoding(readPrefix(stream, 3), encoding, TEncoding.UTF8);
 
     if bomSize = 0 then begin
-      charset := fResponse.contentCharSet.trim([' ', '"', #39]);
+      charset := fResponseInfo.charset;
 
       if (charset <> '') and not sameText(charset, 'utf-8') then begin
         try
@@ -1446,6 +1530,40 @@ begin
   end;
 
   result := fData;
+end;
+
+function THttpResponse.responseDetails: THttpResponseInfo;
+begin
+  result := fResponseInfo;
+  result.durationMs := fRequestDetails.durationMs;
+  result.hasError := hasError;
+  result.errorType := errorType;
+  result.errorCode := errorCode;
+  result.errorMessage := errorMessage;
+  result.exceptionClass := exceptionClass;
+  result.hasResponse := hasResponse;
+
+  if not result.hasResponse then
+    exit;
+
+  result.headers := copy(fResponseInfo.headers, 0, length(fResponseInfo.headers));
+  result.cookies := copy(fResponseInfo.cookies, 0, length(fResponseInfo.cookies));
+  result.success := success;
+  result.httpError := (result.statusCode >= 400) and (result.statusCode < 600);
+  result.contentType := contentType;
+  result.contentLength := contentLength;
+  result.hasContent := result.contentLength > 0;
+  result.isJson := isJson;
+  result.isText := isText;
+
+  if result.hasContent then begin
+    if result.isText then begin
+      result.bodyKind := hbText;
+      result.body := data;
+    end
+    else
+      result.bodyKind := hbBinary;
+  end;
 end;
 
 function THttpResponse.requestDetails: THttpRequestInfo;
@@ -1504,10 +1622,7 @@ end;
 
 function THttpResponse.statusCode: integer;
 begin
-  if fResponse = nil then
-    exit(0);
-
-  result := fResponse.statusCode;
+  result := fResponseInfo.statusCode;
 end;
 
 function THttpResponse.success: boolean;
