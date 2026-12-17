@@ -12,7 +12,8 @@ uses
   netHttpParams,
   netHttpHeaders,
   netHttpUrl,
-  netHttpResponse;
+  netHttpResponse,
+  netHttpMonitor;
 
 type
   TKeyValuePair = netHttpTypes.TKeyValuePair;
@@ -63,8 +64,7 @@ type
     TRequestKind = (rkGet, rkDelete, rkDeleteJson, rkPostJson, rkPostForm, rkPostMultipart, rkPutJson,
       rkPutForm, rkPatch, rkPostStream, rkPutStream);
   private
-    fMonitor: THttpMonitorHandler;
-    fNotifying: boolean;
+    fMonitor: TNetHttpMonitor;
 
     fUrl: TNetHttpUrl;
     fRequest: THttpClient;
@@ -147,7 +147,6 @@ uses
 {$ENDIF}
 {$ENDIF}
 
-  System.SyncObjs,
   System.Diagnostics,
   System.StrUtils,
   System.SysUtils,
@@ -411,12 +410,9 @@ begin
   result := THttpResponse.newFailure(details, finishedAt, classifyTransportError(err, code), code, err.className);
 end;
 
-var
-  nextHttpRequestId: integer;
-
 function THttpRequest.onMonitor(const handler: THttpMonitorHandler): IHttpClient;
 begin
-  fMonitor := handler;
+  fMonitor.setHandler(handler);
   result := self;
 end;
 
@@ -447,73 +443,7 @@ var
   timer: TStopwatch;
   finishedAt: TDateTime;
 
-  handler: THttpMonitorHandler;
-  requestId: integer;
-  started: boolean;
-
-  procedure notify(kind: THttpMonitorKind; const reply: IHttpResponse; failure: Exception = nil);
-  var
-    event: THttpMonitorEvent;
-  begin
-    try
-      event := default (THttpMonitorEvent);
-      event.requestId := requestId;
-      event.kind := kind;
-
-      event.request := details;
-      event.request.headers := copy(details.headers, 0, length(details.headers));
-      event.request.fields := copy(details.fields, 0, length(details.fields));
-
-      if assigned(reply) then begin
-        event.response.hasResponse := reply.hasResponse;
-        event.response.statusCode := reply.statusCode;
-        event.response.success := reply.success;
-        event.response.httpError := kind = hmHttpError;
-        event.response.hasError := reply.hasError;
-        event.response.errorType := reply.errorType;
-        event.response.errorCode := reply.errorCode;
-        event.response.exceptionClass := reply.exceptionClass;
-        event.response.contentLength := reply.contentLength;
-        event.response.hasContent := reply.hasContent;
-        event.response.isJson := reply.isJson;
-        event.response.isText := reply.isText;
-
-        if event.response.hasContent then begin
-          if event.response.isText then
-            event.response.bodyKind := hbText
-          else
-            event.response.bodyKind := hbBinary;
-        end;
-
-        event.response.declaredContentLength := -1;
-        event.response.finishedAt := finishedAt;
-        event.response.durationMs := details.durationMs;
-
-        try
-          event.response := reply.responseDetails;
-        except
-          //Keep metadata if the response body cannot be decoded.
-          on Exception do;
-        end;
-      end
-      else if assigned(failure) then begin
-        event.response.hasError := true;
-        event.response.errorType := heUnknown;
-        event.response.exceptionClass := failure.className;
-        event.response.durationMs := details.durationMs;
-        event.response.finishedAt := now;
-      end;
-
-      fNotifying := true;
-      try
-        handler(event);
-      finally
-        fNotifying := false;
-      end;
-    except
-      on Exception do;
-    end;
-  end;
+  monitorContext: THttpMonitorContext;
 
   procedure captureRequest;
   var
@@ -627,10 +557,7 @@ var
       captureRequest;
       details.startedAt := now;
 
-      if assigned(handler) then begin
-        started := true;
-        notify(hmStarted, nil);
-      end;
+      fMonitor.notifyStarted(monitorContext, details);
 
       timer := TStopwatch.StartNew;
 
@@ -703,36 +630,22 @@ var
   end;
 
 begin
-  if fNotifying then
-    raise EInvalidOpException.Create('Requisicao recursiva no monitor HTTP');
-
-  handler := fMonitor;
-
-  if not assigned(handler) then
+  if not fMonitor.prepare(monitorContext) then
     exit(performRequest);
-
-  requestId := TInterlocked.Increment(nextHttpRequestId);
-  started := false;
 
   try
     result := performRequest;
   except
     on err: Exception do begin
-      if started then begin
+      if monitorContext.started then begin
         details.durationMs := timer.elapsedMilliseconds;
-        notify(hmException, nil, err);
+        fMonitor.notifyException(monitorContext, details, err);
       end;
-
       raise;
     end;
   end;
 
-  if result.hasError then
-    notify(hmTransportError, result)
-  else if (result.statusCode >= 400) and (result.statusCode < 600) then
-    notify(hmHttpError, result)
-  else
-    notify(hmCompleted, result);
+  fMonitor.notifyFinished(monitorContext, details, result, finishedAt);
 end;
 
 function THttpRequest.get(url: string): IHttpResponse;

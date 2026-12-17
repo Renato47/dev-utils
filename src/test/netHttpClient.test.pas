@@ -520,6 +520,57 @@ begin
   check(client.get('plain').success and (count = 2), 'desativacao do callback');
 end;
 
+procedure testMonitorScope(api: TLocalApi);
+var
+  client, other: IHttpClient;
+  firstId, lastId, count, otherCount, before: integer;
+  blocked: boolean;
+begin
+  count := 0;
+  otherCount := 0;
+  firstId := 0;
+  lastId := 0;
+  blocked := false;
+  client := THttpRequest.new.baseUrl(api.url);
+  other := THttpRequest.new.baseUrl(api.url);
+  client.onMonitor(
+    procedure(const event: THttpMonitorEvent)
+    begin
+      inc(count);
+      if event.kind = hmStarted then begin
+        firstId := event.requestId;
+        client.onMonitor(nil);
+        try
+          client.get('recursive');
+        except
+          on EInvalidOpException do
+            blocked := true;
+        end;
+        if other.get('plain').success then
+          inc(otherCount);
+      end
+      else if event.kind = hmCompleted then
+        lastId := event.requestId;
+    end);
+  try
+    try
+      client.get('//invalid');
+      check(false, 'destino invalido aceito');
+    except
+      on EArgumentException do ;
+    end;
+    check(count = 0, 'falha de preparo nao inicia monitoramento');
+
+    before := api.hits;
+    check(client.get('plain').success, 'requisicao monitorada');
+    check(blocked and (otherCount = 1) and (api.hits = before + 2), 'recursao e isolamento entre clientes');
+    check((count = 2) and (firstId <> 0) and (firstId = lastId), 'callback preservado ate o fim');
+    check(client.get('plain').success and (count = 2), 'proxima requisicao sem callback');
+  finally
+    client.onMonitor(nil);
+  end;
+end;
+
 procedure testTimeout(const url: string);
 var
   client: IHttpClient;
@@ -562,8 +613,12 @@ begin
       testFiles(api.url);
       writeln('HTTP monitor');
       testMonitor(api.url);
+      testMonitorScope(api);
       writeln('HTTP timeout');
+      flush(output);
       testTimeout(api.url);
+      writeln('HTTP server shutdown');
+      flush(output);
     finally
       other.free;
     end;
