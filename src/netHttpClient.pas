@@ -3,9 +3,7 @@ unit netHttpClient;
 interface
 
 uses
-  System.Net.URLClient, //clear warning in THTTPClient.SetContentType
-  System.NetConsts, //clear warning in THTTPClient.SetContentType
-  System.Net.HttpClient,
+  System.Net.URLClient,
   System.Net.Mime,
   System.Classes,
   netHttpTypes,
@@ -13,7 +11,8 @@ uses
   netHttpHeaders,
   netHttpUrl,
   netHttpResponse,
-  netHttpMonitor;
+  netHttpMonitor,
+  netHttpTransport;
 
 type
   TKeyValuePair = netHttpTypes.TKeyValuePair;
@@ -67,7 +66,7 @@ type
     fMonitor: TNetHttpMonitor;
 
     fUrl: TNetHttpUrl;
-    fRequest: THttpClient;
+    fTransport: TNetHttpTransport;
 
     fHeaders: TNetHttpHeaders;
 
@@ -133,28 +132,8 @@ type
 implementation
 
 uses
-
-{$IFDEF MSWINDOWS}
-
-  Winapi.Windows,
-  Winapi.WinSock2,
-  Winapi.WinHttp,
-
-{$IF CompilerVersion < 34.0}
-
-  System.Rtti,
-
-{$ENDIF}
-{$ENDIF}
-
   System.Diagnostics,
-  System.StrUtils,
-  System.SysUtils,
-  System.TypInfo;
-
-const
-  defaultConnectionTimeout = 10000;
-  defaultResponseTimeout = 30000;
+  System.SysUtils;
 
 function THttpRequest.setHeader(const key, value: string): IHttpClient;
 begin
@@ -204,68 +183,15 @@ begin
   result := self;
 end;
 
-{$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
-
-//No Seattle a RTL nao expoe os timeouts. A sessao pertence ao TWinHTTPClient.
-//Localizar por nome evita depender do deslocamento do campo privado na memoria.
-procedure setSessionTimeout(client: THttpClient; option: cardinal; milliseconds: integer);
-var
-  context: TRttiContext;
-  field: TRttiField;
-  session: HINTERNET;
-begin
-  context := TRttiContext.Create;
-
-  try
-    field := context.getType(client.classType).getField('FWSession');
-
-    if not assigned(field) or not assigned(field.fieldType) or (field.fieldType.typeKind <> tkPointer) then
-      raise ENotSupportedException.Create('Sessao WinHTTP indisponivel para configurar o timeout.');
-
-    session := field.getValue(client).asType<Pointer>;
-
-    if session = nil then
-      raise EInvalidOpException.Create('Sessao WinHTTP nao inicializada.');
-
-    if not WinHttpSetOption(session, option, @milliseconds, sizeOf(milliseconds)) then
-      raiseLastOSError;
-
-    //O WinHTTP separa a espera pelos cabecalhos da espera por dados.
-    if option = WINHTTP_OPTION_RECEIVE_TIMEOUT then
-      if not WinHttpSetOption(
-        session,
-        WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
-        @milliseconds,
-        sizeOf(milliseconds)
-        )
-      then
-        raiseLastOSError;
-  finally
-    context.free;
-  end;
-end;
-
-{$ENDIF}
-
 function THttpRequest.connectionTimeout(milliseconds: integer): IHttpClient;
 begin
-  if milliseconds <= 0 then
-    raise EArgumentOutOfRangeException.Create('O timeout de conexao deve ser positivo.');
+  fTransport.connectionTimeout(milliseconds);
+  result := self;
+end;
 
-{$IF CompilerVersion >= 34.0}
-
-  fRequest.connectionTimeout := milliseconds;
-
-{$ELSEIF Defined(MSWINDOWS)}
-
-  setSessionTimeout(fRequest, WINHTTP_OPTION_CONNECT_TIMEOUT, milliseconds);
-
-{$ELSE}
-
-  raise ENotSupportedException.Create('Timeout de conexao indisponivel nesta RTL.');
-
-{$IFEND}
-
+function THttpRequest.responseTimeout(milliseconds: integer): IHttpClient;
+begin
+  fTransport.responseTimeout(milliseconds);
   result := self;
 end;
 
@@ -274,140 +200,31 @@ var
   originChanged: boolean;
 begin
   fUrl.setBaseUrl(value, originChanged);
+
   if originChanged then begin
     fHeaders.clearHeaders;
     fHeaders.clearCommonHeaders;
   end;
 
-  fRequest.handleRedirects := not fUrl.hasBaseUrl;
-  result := self;
-end;
-
-//Seattle can follow HTTP 308 despite HandleRedirects=False. The RTL resets
-//the response stream before replaying the request, even for an empty body.
-type
-  TSingleRequestStream = class(TMemoryStream)
-  protected
-    procedure SetSize(const newSize: int64); override;
-  end;
-
-procedure TSingleRequestStream.SetSize(const newSize: int64);
-begin
-  if newSize = 0 then
-    raise ENetHTTPRequestException.Create('Reenvio automatico bloqueado pela URL base');
-
-  inherited SetSize(newSize);
-end;
-
-function THttpRequest.responseTimeout(milliseconds: integer): IHttpClient;
-begin
-  if milliseconds <= 0 then
-    raise EArgumentOutOfRangeException.Create('O timeout de resposta deve ser positivo.');
-
-{$IF CompilerVersion >= 34.0}
-
-  fRequest.responseTimeout := milliseconds;
-
-{$ELSEIF Defined(MSWINDOWS)}
-
-  setSessionTimeout(fRequest, WINHTTP_OPTION_RECEIVE_TIMEOUT, milliseconds);
-
-{$ELSE}
-
-  raise ENotSupportedException.Create('Timeout de resposta indisponivel nesta RTL.');
-
-{$IFEND}
-
+  fTransport.setHandleRedirects(not fUrl.hasBaseUrl);
   result := self;
 end;
 
 constructor THttpRequest.Create;
 begin
-  fRequest := THttpClient.Create;
-
-  fRequest.AcceptCharSet := 'utf-8';
-
-{$IF Defined(MSWINDOWS) or (CompilerVersion >= 34.0)}
-
-  connectionTimeout(defaultConnectionTimeout);
-  responseTimeout(defaultResponseTimeout);
-
-{$ENDIF}
-
+  inherited Create;
+  fTransport := TNetHttpTransport.Create;
 end;
 
 destructor THttpRequest.Destroy;
 begin
-  fRequest.free;
-
+  fTransport.free;
   inherited;
 end;
 
 class function THttpRequest.New: IHttpClient;
 begin
   result := THttpRequest.Create;
-end;
-
-function classifyTransportError(const err: Exception; code: integer): THttpErrorType;
-begin
-  if err is ENetHTTPCertificateException then
-    exit(heCertificate);
-
-  if err is EAbort then
-    exit(heCancelled);
-
-  result := heUnknown;
-
-{$IFDEF MSWINDOWS}
-
-  case code of
-    ERROR_WINHTTP_TIMEOUT, ERROR_TIMEOUT, WSAETIMEDOUT:
-      result := heTimeout;
-
-    ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
-      ERROR_CONNECTION_REFUSED, ERROR_NETWORK_UNREACHABLE,
-      ERROR_HOST_UNREACHABLE, WSAENETDOWN, WSAENETUNREACH,
-      WSAENETRESET, WSAECONNABORTED, WSAECONNRESET,
-      WSAECONNREFUSED, WSAEHOSTDOWN, WSAEHOSTUNREACH:
-      result := heConnection;
-
-    ERROR_WINHTTP_NAME_NOT_RESOLVED, WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_DATA:
-      result := heDns;
-
-    ERROR_WINHTTP_OPERATION_CANCELLED, ERROR_OPERATION_ABORTED, ERROR_CANCELLED:
-      result := heCancelled;
-
-    ERROR_WINHTTP_SECURE_CERT_DATE_INVALID, ERROR_WINHTTP_SECURE_CERT_CN_INVALID,
-      ERROR_WINHTTP_SECURE_INVALID_CA, ERROR_WINHTTP_SECURE_CERT_REV_FAILED,
-      ERROR_WINHTTP_SECURE_INVALID_CERT, ERROR_WINHTTP_SECURE_CERT_REVOKED,
-      ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE, ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED,
-      ERROR_WINHTTP_CLIENT_CERT_NO_PRIVATE_KEY, ERROR_WINHTTP_CLIENT_CERT_NO_ACCESS_PRIVATE_KEY:
-      result := heCertificate;
-
-    ERROR_WINHTTP_SECURE_CHANNEL_ERROR, ERROR_WINHTTP_SECURE_FAILURE:
-      result := heTls;
-
-    ERROR_WINHTTP_INVALID_SERVER_RESPONSE, ERROR_WINHTTP_INVALID_HEADER,
-      ERROR_WINHTTP_HEADER_SIZE_OVERFLOW, ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW,
-      ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW:
-      result := heInvalidResponse;
-  end;
-
-{$ENDIF}
-
-end;
-
-function transportFailure(
-  const err: Exception;
-  code: integer;
-  const details: THttpRequestInfo;
-  finishedAt: TDateTime
-  ): IHttpResponse;
-begin
-  if err is EOSError then
-    code := EOSError(err).errorCode;
-
-  result := THttpResponse.newFailure(details, finishedAt, classifyTransportError(err, code), code, err.className);
 end;
 
 function THttpRequest.onMonitor(const handler: THttpMonitorHandler): IHttpClient;
@@ -433,12 +250,9 @@ var
   headers: TNameValueArray;
   stream: TStringStream;
   originalPosition: int64;
-  request: System.Net.HttpClient.IHttpRequest;
+  body: TStream;
   multipart: TMultipartFormData;
-  code: integer;
-  response: System.Net.HttpClient.IHttpResponse;
   content, requestUrl: string;
-  responseStream: TMemoryStream;
   details: THttpRequestInfo;
   timer: TStopwatch;
   finishedAt: TDateTime;
@@ -490,7 +304,6 @@ var
   function performRequest: IHttpResponse;
   begin
     multipart := nil;
-    responseStream := nil;
     stream := nil;
     originalPosition := -1;
 
@@ -505,7 +318,8 @@ var
         rkPostMultipart:
           headers := fHeaders.buildMultipart;
 
-        rkPostStream, rkPutStream: begin
+        rkPostStream, rkPutStream:
+          begin
             if source = nil then
               raise EArgumentNilException.Create('source');
 
@@ -523,16 +337,7 @@ var
 
         source.position := 0;
 
-        if (source.position <> 0) or (source.size < 0) then
-          raise EStreamError.Create('Stream sem suporte a posicionamento');
-
-{$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
-
-        if source.size > high(cardinal) then
-          raise EStreamError.Create('Arquivo excede o limite de envio do WinHTTP');
-
-{$ENDIF}
-
+        fTransport.validateSource(source);
       end;
 
       if kind = rkGet then
@@ -561,66 +366,15 @@ var
 
       timer := TStopwatch.StartNew;
 
-      try
+      if multipart <> nil then
+        body := multipart.stream
+      else if source <> nil then
+        body := source
+      else
+        body := stream;
 
-{$IFDEF MSWINDOWS}
-
-        setLastError(0);
-
-{$ENDIF}
-
-        request := fRequest.getRequest(methods[kind], requestUrl);
-
-        if kind = rkPostMultipart then begin
-          request.sourceStream := multipart.stream;
-          request.sourceStream.position := 0;
-          request.addHeader('Content-Type', multipart.MimeTypeHeader);
-        end
-        else if source <> nil then
-          request.sourceStream := source
-        else
-          request.sourceStream := stream;
-
-{$IFDEF MSWINDOWS}
-
-        setLastError(0);
-
-{$ENDIF}
-
-        if fUrl.hasBaseUrl then
-          responseStream := TSingleRequestStream.Create;
-
-        response := fRequest.execute(request, responseStream, headers);
-      except
-        on err: Exception do begin
-
-{$IFDEF MSWINDOWS}
-
-          code := getLastError;
-
-{$ELSE}
-
-          code := 0;
-
-{$ENDIF}
-
-          if not((err is ENetException) or (err is EOSError) or (err is EAbort)) then
-            raise;
-
-          details.durationMs := timer.elapsedMilliseconds;
-          finishedAt := now;
-          exit(transportFailure(err, code, details, finishedAt));
-        end;
-      end;
-
-      details.durationMs := timer.elapsedMilliseconds;
-      finishedAt := now;
-
-      result := THttpResponse.newResponse(response, details, finishedAt, responseStream);
+      result := fTransport.execute(requestUrl, headers, body, details, timer, finishedAt);
     finally
-      response := nil;
-      responseStream.free;
-      request := nil;
       fHeaders.clearHeaders;
       stream.free;
 
@@ -641,6 +395,7 @@ begin
         details.durationMs := timer.elapsedMilliseconds;
         fMonitor.notifyException(monitorContext, details, err);
       end;
+
       raise;
     end;
   end;

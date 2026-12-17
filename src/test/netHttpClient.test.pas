@@ -575,6 +575,7 @@ procedure testTimeout(const url: string);
 var
   client: IHttpClient;
   reply: IHttpResponse;
+  last: THttpMonitorEvent;
 begin
   client := THttpRequest.new.baseUrl(url);
   try
@@ -583,11 +584,30 @@ begin
   except
     on EArgumentOutOfRangeException do ;
   end;
+  try
+    client.responseTimeout(0);
+    check(false, 'timeout de resposta invalido');
+  except
+    on EArgumentOutOfRangeException do ;
+  end;
+
+  client.onMonitor(
+    procedure(const event: THttpMonitorEvent)
+    begin
+      last := event;
+    end);
+
   // WinHTTP may check response deadlines in multi-second intervals.
   // Exercise classification with a long delay, not a wall-clock precision assertion.
   reply := client.responseTimeout(200).post('slow', '{}');
   check(reply.hasError and not reply.hasResponse and (reply.errorType = heTimeout),
     'timeout de resposta, tipo ' + intToStr(ord(reply.errorType)) + ', codigo ' + intToStr(reply.errorCode));
+  check((last.kind = hmTransportError) and (last.response.errorType = heTimeout) and
+    (last.response.errorCode = reply.errorCode), 'evento de timeout');
+
+  reply := client.connectionTimeout(5000).responseTimeout(5000).get('plain');
+  check(reply.success and (reply.data = '/plain') and (last.kind = hmCompleted),
+    'reutilizacao do cliente apos timeout');
 end;
 
 procedure testNetHttpClient;

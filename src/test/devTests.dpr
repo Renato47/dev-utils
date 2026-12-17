@@ -18,6 +18,7 @@ uses
   netHttpUrl in '..\http\netHttpUrl.pas',
   netHttpResponse in '..\http\netHttpResponse.pas',
   netHttpMonitor in '..\http\netHttpMonitor.pas',
+  netHttpTransport in '..\http\netHttpTransport.pas',
   netHttpClient in '..\netHttpClient.pas';
 
 begin

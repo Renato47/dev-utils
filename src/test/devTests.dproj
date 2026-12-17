@@ -147,6 +147,7 @@
         <DCCReference Include="..\http\netHttpUrl.pas"/>
         <DCCReference Include="..\http\netHttpResponse.pas"/>
         <DCCReference Include="..\http\netHttpMonitor.pas"/>
+        <DCCReference Include="..\http\netHttpTransport.pas"/>
         <DCCReference Include="..\netHttpClient.pas"/>
         <BuildConfiguration Include="Release">
             <Key>Cfg_2</Key>
