@@ -352,6 +352,39 @@ begin
   check(client.get('plain').data = '/plain', 'texto simples');
 end;
 
+procedure testResponseLifetime(const url: string);
+var
+  client: IHttpClient;
+  reply, failure: IHttpResponse;
+  info: THttpResponseInfo;
+  content: TBytes;
+begin
+  client := THttpRequest.new.baseUrl(url);
+  reply := client.get('plain');
+  failure := client.get('drop');
+  client := nil;
+
+  // Read after releasing the client, before the text cache has been populated.
+  content := readBytes(reply);
+  check(TEncoding.UTF8.getString(content) = '/plain', 'stream independente do cliente');
+  check(reply.data = '/plain', 'leitura de texto depois de saveToStream');
+  check(TEncoding.UTF8.getString(readBytes(reply)) = reply.data, 'releitura do stream');
+  check(reply.requestDetails.url = url + '/plain', 'URL preservada na resposta');
+  check(reply.requestInfo.startsWith('GET ' + url + '/plain'), 'diagnostico da resposta');
+
+  info := failure.responseDetails;
+  check(info.hasError and not info.hasResponse and not info.httpError, 'falha de transporte');
+  check((info.errorMessage <> '') and (info.exceptionClass <> '') and
+    (info.errorType = failure.errorType), 'metadados da falha');
+  check((info.finishedAt >= failure.requestDetails.startedAt) and
+    (info.durationMs = failure.requestDetails.durationMs), 'tempo da falha');
+  check(failure.requestInfo.contains(info.errorMessage), 'diagnostico da falha');
+  check((failure.data = '') and (length(readBytes(failure)) = 0), 'falha sem conteudo');
+
+  reply := THttpRequest.new.get(url + '/plain');
+  check(reply.success and (reply.data = '/plain'), 'stream da RTL sem URL base');
+end;
+
 procedure testFiles(const url: string);
 var
   client: IHttpClient;
@@ -524,6 +557,7 @@ begin
       testBodies(api.url);
       writeln('HTTP responses');
       testResponses(api.url);
+      testResponseLifetime(api.url);
       writeln('HTTP files');
       testFiles(api.url);
       writeln('HTTP monitor');

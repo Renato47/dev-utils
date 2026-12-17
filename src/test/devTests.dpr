@@ -16,6 +16,7 @@ uses
   netHttpTypes in '..\http\netHttpTypes.pas',
   netHttpParams in '..\http\netHttpParams.pas',
   netHttpUrl in '..\http\netHttpUrl.pas',
+  netHttpResponse in '..\http\netHttpResponse.pas',
   netHttpClient in '..\netHttpClient.pas';
 
 begin
