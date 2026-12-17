@@ -173,39 +173,21 @@ function headerIndex(const headers: TNameValueArray; const key: string): integer
 implementation
 
 uses
-  System.SysUtils;
+  netHttpHeaders;
 
 function headerIndex(const headers: TNameValueArray; const key: string): integer;
-var
-  n: integer;
 begin
-  for n := 0 to high(headers) do
-    if sameText(headers[n].name, key) then
-      exit(n);
-
-  result := -1;
-end;
-
-function findHeaderValue(const headers: TNameValueArray; const name: string): string;
-var
-  index: integer;
-begin
-  index := headerIndex(headers, name);
-
-  if index < 0 then
-    exit('');
-
-  result := headers[index].value;
+  result := TNetHttpHeaders.indexOf(headers, key);
 end;
 
 function THttpRequestInfo.headerValue(const name: string): string;
 begin
-  result := findHeaderValue(headers, name);
+  result := TNetHttpHeaders.valueOf(headers, name);
 end;
 
 function THttpResponseInfo.headerValue(const name: string): string;
 begin
-  result := findHeaderValue(headers, name);
+  result := TNetHttpHeaders.valueOf(headers, name);
 end;
 
 end.

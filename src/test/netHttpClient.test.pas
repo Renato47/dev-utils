@@ -159,6 +159,42 @@ begin
   check(length(reply.requestDetails.headers) = 0, 'limpeza dos headers');
 end;
 
+procedure testHeaderScope(const url: string);
+var
+  client, other: IHttpClient;
+  reply: IHttpResponse;
+  source: TStringStream;
+begin
+  client := THttpRequest.new.baseUrl(url).apiKey('X-Key', 'common');
+  other := THttpRequest.new.baseUrl(url);
+  reply := other.get('headers');
+  check(reply.success and (reply.responseDetails.headerValue('X-Key') = ''), 'isolamento entre clientes');
+
+  reply := client.apiKey('X-Key', 'once', false).get('drop');
+  check(reply.hasError and (reply.requestDetails.headerValue('X-Key') = 'once'), 'chave temporaria na falha');
+  reply := client.get('headers');
+  check(reply.responseDetails.headerValue('X-Key') = 'common', 'limpeza apos falha de transporte');
+
+  client.setCommonHeader('Content-Type', 'text/plain');
+  reply := client.setHeader('content-type', 'application/xml').post('echo', '<ok/>');
+  check(reply.responseDetails.headerValue('X-Type') = 'application/xml', 'tipo temporario sobre o comum');
+  source := TStringStream.Create('sample', TEncoding.UTF8);
+  try
+    reply := client.putStream('echo', source, 'text/csv');
+    check(reply.responseDetails.headerValue('X-Type') = 'text/csv', 'tipo explicito do stream');
+    reply := client.postStream('echo', source);
+    check(reply.responseDetails.headerValue('X-Type') = 'text/plain', 'tipo comum do stream');
+  finally
+    source.free;
+  end;
+
+  reply := client.post('echo', TFormData.new.addField('id', '42'));
+  check(reply.responseDetails.headerValue('X-Type').startsWith('multipart/form-data; boundary='),
+    'boundary do multipart sobre o tipo comum');
+  reply := client.post('echo', 'text');
+  check(reply.responseDetails.headerValue('X-Type') = 'text/plain', 'tipo comum preservado apos multipart');
+end;
+
 procedure testUrls(api, other: TLocalApi);
 var
   client: IHttpClient;
@@ -414,6 +450,7 @@ begin
     try
       writeln('HTTP headers');
       testHeaders(api.url);
+      testHeaderScope(api.url);
       writeln('HTTP URLs');
       testUrls(api, other);
       writeln('HTTP bodies');

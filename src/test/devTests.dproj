@@ -141,6 +141,7 @@
         <DCCReference Include="..\uIniFiles.pas"/>
         <DCCReference Include="..\JsonUtils.pas"/>
         <DCCReference Include="JsonUtils.test.pas"/>
+        <DCCReference Include="..\http\netHttpHeaders.pas"/>
         <DCCReference Include="..\http\netHttpTypes.pas"/>
         <DCCReference Include="..\http\netHttpParams.pas"/>
         <DCCReference Include="..\netHttpClient.pas"/>

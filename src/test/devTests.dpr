@@ -12,6 +12,7 @@ uses
   uIniFiles in '..\uIniFiles.pas',
   JsonUtils in '..\JsonUtils.pas',
   JsonUtils.test in 'JsonUtils.test.pas',
+  netHttpHeaders in '..\http\netHttpHeaders.pas',
   netHttpTypes in '..\http\netHttpTypes.pas',
   netHttpParams in '..\http\netHttpParams.pas',
   netHttpClient in '..\netHttpClient.pas';

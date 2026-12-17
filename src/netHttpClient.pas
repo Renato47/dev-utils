@@ -9,7 +9,8 @@ uses
   System.Net.Mime,
   System.Classes,
   netHttpTypes,
-  netHttpParams;
+  netHttpParams,
+  netHttpHeaders;
 
 type
   TKeyValuePair = netHttpTypes.TKeyValuePair;
@@ -110,12 +111,9 @@ type
     fBaseUrl: string;
     fRequest: THttpClient;
 
-    fCommonHeaders: System.Net.URLClient.TNameValueArray;
-    fHeaders: System.Net.URLClient.TNameValueArray;
+    fHeaders: TNetHttpHeaders;
 
     function resolveUrl(const url: string): string;
-
-    function setCredential(const headerName, value: string; common: boolean): IHttpClient;
 
     function sendFile(kind: TRequestKind; const url, filePath, contentType: string): IHttpResponse;
 
@@ -129,10 +127,6 @@ type
       source: TStream = nil;
       const mediaType: string = ''
       ): IHttpResponse;
-
-    function buildHeaders(kind: TRequestKind): TNameValueArray;
-    procedure clearHeaders;
-
   public
     constructor Create;
     destructor Destroy; override;
@@ -201,150 +195,58 @@ uses
   System.Diagnostics,
   System.StrUtils,
   System.SysUtils,
-  System.NetEncoding,
   System.TypInfo;
 
 const
   defaultConnectionTimeout = 10000;
   defaultResponseTimeout = 30000;
 
-procedure putHeader(var headers: TNameValueArray; const key, value: string);
-var
-  index: integer;
-begin
-  index := headerIndex(headers, key);
-
-  if index < 0 then begin
-    index := length(headers);
-    setLength(headers, index + 1);
-  end;
-
-  headers[index] := TNameValuePair.Create(key, value);
-end;
-
-procedure dropHeader(var headers: TNameValueArray; const key: string);
-var
-  index, n: integer;
-begin
-  index := headerIndex(headers, key);
-
-  if index < 0 then
-    exit;
-
-  for n := index to high(headers) - 1 do
-    headers[n] := headers[n + 1];
-
-  setLength(headers, length(headers) - 1);
-end;
-
 function THttpRequest.setHeader(const key, value: string): IHttpClient;
 begin
-  putHeader(fHeaders, key, value);
+  fHeaders.setHeader(key, value);
   result := self;
 end;
 
 function THttpRequest.setCommonHeader(const key, value: string): IHttpClient;
 begin
-  putHeader(fCommonHeaders, key, value);
+  fHeaders.setCommonHeader(key, value);
   result := self;
 end;
 
 function THttpRequest.removeHeader(const key: string): IHttpClient;
 begin
-  dropHeader(fHeaders, key);
+  fHeaders.removeHeader(key);
   result := self;
 end;
 
 function THttpRequest.removeCommonHeader(const key: string): IHttpClient;
 begin
-  dropHeader(fCommonHeaders, key);
+  fHeaders.removeCommonHeader(key);
   result := self;
 end;
 
 function THttpRequest.clearCommonHeaders: IHttpClient;
 begin
-  fCommonHeaders := nil;
+  fHeaders.clearCommonHeaders;
   result := self;
 end;
 
-function THttpRequest.setCredential(const headerName, value: string; common: boolean): IHttpClient;
-begin
-  if common then
-    result := setCommonHeader(headerName, value)
-  else
-    result := setHeader(headerName, value);
-end;
-
 function THttpRequest.basicAuthentication(const username, password: string; common: boolean): IHttpClient;
-var
-  encoder: TBase64Encoding;
 begin
-  encoder := TBase64Encoding.Create(0);
-  try
-    result := setCredential('Authorization', 'Basic ' + encoder.encode(username + ':' + password), common);
-  finally
-    encoder.free;
-  end;
-end;
-
-procedure validateCredential(const value: string);
-var
-  ch: char;
-begin
-  if value.trim.isEmpty then
-    raise EArgumentException.Create('Credencial HTTP vazia.');
-
-  for ch in value do
-    if (ord(ch) < 32) or (ord(ch) = 127) then
-      raise EArgumentException.Create('Caractere de controle na credencial HTTP.');
+  fHeaders.basicAuthentication(username, password, common);
+  result := self;
 end;
 
 function THttpRequest.bearerAuthentication(const token: string; common: boolean): IHttpClient;
 begin
-  validateCredential(token);
-  result := setCredential('Authorization', 'Bearer ' + token.trim, common);
+  fHeaders.bearerAuthentication(token, common);
+  result := self;
 end;
 
 function THttpRequest.apiKey(const headerName, value: string; common: boolean): IHttpClient;
-var
-  ch: char;
 begin
-  if headerName.isEmpty then
-    raise EArgumentException.Create('Nome do header da chave de API vazio.');
-
-  for ch in headerName do
-    if not charInSet(ch, ['a' .. 'z', 'A' .. 'Z', '0' .. '9', '!', '#', #36, '%', '&', #39,
-        '*', '+', '-', '.', '^', '_', #96, '|', '~'])
-    then
-      raise EArgumentException.Create('Nome do header da chave de API invalido.');
-
-  validateCredential(value);
-
-  result := setCredential(headerName, value, common);
-end;
-
-procedure THttpRequest.clearHeaders;
-begin
-  setLength(fHeaders, 0);
-end;
-
-function THttpRequest.buildHeaders(kind: TRequestKind): TNameValueArray;
-var
-  pair: TNameValuePair;
-begin
-  result := copy(fCommonHeaders, 0, length(fCommonHeaders));
-
-  for pair in fHeaders do
-    putHeader(result, pair.name, pair.value);
-
-  if kind = rkPostMultipart then
-    dropHeader(result, 'Content-Type')
-  else if headerIndex(result, 'Content-Type') < 0 then
-    case kind of
-      rkDeleteJson, rkPostJson, rkPutJson, rkPatch: putHeader(result, 'Content-Type', 'application/json');
-
-      rkPostForm, rkPutForm: putHeader(result, 'Content-Type', 'application/x-www-form-urlencoded');
-    end;
+  fHeaders.apiKey(headerName, value, common);
+  result := self;
 end;
 
 {$IF Defined(MSWINDOWS) and (CompilerVersion < 34.0)}
@@ -490,8 +392,8 @@ begin
   end;
 
   if (fBaseUrl <> '') and ((normalized = '') or not sameOrigin(TURI.Create(fBaseUrl), uri)) then begin
-    clearHeaders;
-    clearCommonHeaders;
+    fHeaders.clearHeaders;
+    fHeaders.clearCommonHeaders;
   end;
 
   fBaseUrl := normalized;
@@ -885,7 +787,7 @@ var
         details.fileName := extractFileName(TFileStream(source).fileName);
     end
     else if kind = rkPostMultipart then begin
-      putHeader(details.headers, 'Content-Type', multipart.MimeTypeHeader);
+      TNetHttpHeaders.putHeader(details.headers, 'Content-Type', multipart.MimeTypeHeader);
 
       details.bodyKind := hbMultipart;
       details.contentLength := multipart.stream.size;
@@ -908,20 +810,27 @@ var
     originalPosition := -1;
 
     try
-      headers := buildHeaders(kind);
+      case kind of
+        rkDeleteJson, rkPostJson, rkPutJson, rkPatch:
+          headers := fHeaders.build('application/json');
+
+        rkPostForm, rkPutForm:
+          headers := fHeaders.build('application/x-www-form-urlencoded');
+
+        rkPostMultipart:
+          headers := fHeaders.buildMultipart;
+
+        rkPostStream, rkPutStream: begin
+            if source = nil then
+              raise EArgumentNilException.Create('source');
+
+            headers := fHeaders.buildStream(mediaType);
+          end;
+
+        else headers := fHeaders.build;
+      end;
 
       if kind in [rkPostStream, rkPutStream] then begin
-        if source = nil then
-          raise EArgumentNilException.Create('source');
-
-        if mediaType.contains(#13) or mediaType.contains(#10) then
-          raise EArgumentException.Create('Content-Type invalido');
-
-        if mediaType.trim <> '' then
-          putHeader(headers, 'Content-Type', mediaType.trim)
-        else if headerIndex(headers, 'Content-Type') < 0 then
-          putHeader(headers, 'Content-Type', 'application/octet-stream');
-
         originalPosition := source.position;
 
         if originalPosition < 0 then
@@ -1038,7 +947,7 @@ var
       response := nil;
       responseStream.free;
       request := nil;
-      clearHeaders;
+      fHeaders.clearHeaders;
       stream.free;
 
       if originalPosition >= 0 then
@@ -1106,7 +1015,7 @@ begin
   try
     source := TFileStream.Create(filePath, fmOpenRead or fmShareDenyWrite);
   except
-    clearHeaders;
+    fHeaders.clearHeaders;
     raise;
   end;
 
