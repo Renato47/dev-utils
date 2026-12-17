@@ -149,6 +149,10 @@ type
 
     function patch(url, rawText: string): IHttpResponse;
 
+    function allowCookies(enabled: boolean): IHttpClient;
+    function clearCookies: IHttpClient;
+    function handleRedirects(enabled: boolean; maxRedirects: integer = 5): IHttpClient;
+
     function connectionTimeout(milliseconds: integer): IHttpClient;
     function responseTimeout(milliseconds: integer): IHttpClient;
 
@@ -209,6 +213,24 @@ begin
   result := self;
 end;
 
+function THttpRequest.allowCookies(enabled: boolean): IHttpClient;
+begin
+  fTransport.allowCookies(enabled);
+  result := self;
+end;
+
+function THttpRequest.clearCookies: IHttpClient;
+begin
+  fTransport.clearCookies;
+  result := self;
+end;
+
+function THttpRequest.handleRedirects(enabled: boolean; maxRedirects: integer): IHttpClient;
+begin
+  fTransport.setHandleRedirects(enabled, maxRedirects);
+  result := self;
+end;
+
 function THttpRequest.connectionTimeout(milliseconds: integer): IHttpClient;
 begin
   fTransport.connectionTimeout(milliseconds);
@@ -230,9 +252,9 @@ begin
   if originChanged then begin
     fHeaders.clearHeaders;
     fHeaders.clearCommonHeaders;
+    fTransport.clearCookies;
   end;
 
-  fTransport.setHandleRedirects(not fUrl.hasBaseUrl);
   result := self;
 end;
 
@@ -364,7 +386,11 @@ begin
 
   request.details.method := methods[options.kind];
   TNetHttpUrl.splitRequestUrl(request.url, request.details.url, request.details.queryString);
-  request.details.headers := copy(request.headers, 0, length(request.headers));
+
+  request.details.headers := fTransport.requestHeaders(
+    request.url,
+    copy(request.headers, 0, length(request.headers))
+    );
 
   if options.kind = rkPostMultipart then
     TNetHttpHeaders.putHeader(request.details.headers, 'Content-Type', request.details.contentType)

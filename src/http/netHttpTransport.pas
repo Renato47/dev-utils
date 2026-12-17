@@ -14,13 +14,34 @@ type
   TNetHttpTransport = class
   private
     fClient: THttpClient;
+    fCookies: TCookies;
+    fCookieOrigin: string;
+    fAllowCookies: boolean;
+    fMaxRedirects: integer;
+
+    procedure storeCookies(const uri: TURI; const received: TCookiesArray);
+
+    function executeOnce(
+      const url: string;
+      const headers: TNameValueArray;
+      source: TStream;
+      var details: THttpRequestInfo;
+      const timer: TStopwatch;
+      out finishedAt: TDateTime;
+      out location: string
+      ): IHttpResponse;
   public
     constructor Create;
     destructor Destroy; override;
 
     procedure connectionTimeout(milliseconds: integer);
     procedure responseTimeout(milliseconds: integer);
-    procedure setHandleRedirects(enabled: boolean);
+
+    procedure allowCookies(enabled: boolean);
+    procedure clearCookies;
+    procedure setHandleRedirects(enabled: boolean; maxRedirects: integer);
+
+    function requestHeaders(const url: string; const headers: TNameValueArray): TNameValueArray;
     procedure validateSource(source: TStream);
 
     function execute(
@@ -52,9 +73,12 @@ uses
 
   System.SysUtils,
   System.TypInfo,
+  netHttpHeaders,
+  netHttpUrl,
   netHttpResponse;
 
 const
+  maxStoredCookies = 50;
   defaultConnectionTimeout = 10000;
   defaultResponseTimeout = 30000;
 
@@ -69,7 +93,7 @@ type
 procedure TSingleRequestStream.SetSize(const newSize: int64);
 begin
   if newSize = 0 then
-    raise ENetHTTPRequestException.Create('Reenvio automatico bloqueado pela URL base');
+    raise ENetHTTPRequestException.Create('Reenvio automatico bloqueado pelo cliente');
 
   inherited SetSize(newSize);
 end;
@@ -164,6 +188,9 @@ begin
   inherited Create;
   fClient := THttpClient.Create;
 
+  fCookies := TCookies.Create;
+  fClient.allowCookies := false;
+  fClient.handleRedirects := false;
   fClient.AcceptCharSet := 'utf-8';
 
 {$IF Defined(MSWINDOWS) or (CompilerVersion >= 34.0)}
@@ -177,14 +204,110 @@ end;
 
 destructor TNetHttpTransport.Destroy;
 begin
+  fCookies.free;
   fClient.free;
 
   inherited;
 end;
 
-procedure TNetHttpTransport.setHandleRedirects(enabled: boolean);
+procedure TNetHttpTransport.setHandleRedirects(enabled: boolean; maxRedirects: integer);
 begin
-  fClient.handleRedirects := enabled;
+  if enabled and (maxRedirects <= 0) then
+    raise EArgumentOutOfRangeException.Create('Limite de redirecionamentos deve ser positivo');
+
+  if enabled then
+    fMaxRedirects := maxRedirects
+  else
+    fMaxRedirects := 0;
+end;
+
+procedure TNetHttpTransport.clearCookies;
+begin
+  fCookies.clear;
+  fCookieOrigin := '';
+end;
+
+procedure TNetHttpTransport.allowCookies(enabled: boolean);
+begin
+  fAllowCookies := enabled;
+
+  if not enabled then
+    clearCookies;
+end;
+
+procedure TNetHttpTransport.storeCookies(const uri: TURI; const received: TCookiesArray);
+var
+  cookie: TCookie;
+  i: integer;
+begin
+  for cookie in received do begin
+    if (cookie.name = '')
+      or not('.' + uri.host.toLower).endsWith(cookie.domain.toLower)
+      or (cookie.secure and not sameText(uri.scheme, 'https'))
+    then
+      continue;
+
+    for i := fCookies.count - 1 downto 0 do
+      if (fCookies[i].name = cookie.name) and (fCookies[i].path = cookie.path)
+        and sameText(fCookies[i].domain, cookie.domain) then
+        fCookies.delete(i);
+
+    if (cookie.expires = 0) or (cookie.expires > now) then begin
+      if fCookies.count >= maxStoredCookies then
+        fCookies.delete(0);
+
+      fCookies.add(cookie);
+    end;
+  end;
+end;
+
+function TNetHttpTransport.requestHeaders(const url: string; const headers: TNameValueArray): TNameValueArray;
+var
+  i: integer;
+  cookie: TCookie;
+  origin, path, value: string;
+  uri: TURI;
+begin
+  result := headers;
+
+  if not fAllowCookies then
+    exit;
+
+  uri := TURI.Create(url);
+  origin := uri.scheme + '://' + uri.host + ':' + intToStr(uri.port);
+
+  if not sameText(origin, fCookieOrigin) then begin
+    clearCookies;
+    fCookieOrigin := origin;
+  end;
+
+  if headerIndex(headers, 'Cookie') >= 0 then
+    exit;
+
+  path := uri.path;
+
+  if not path.endsWith('/') then
+    path := path + '/';
+
+  value := '';
+
+  for i := fCookies.count - 1 downto 0 do begin
+    cookie := fCookies[i];
+
+    if (cookie.expires <> 0) and (cookie.expires <= now) then
+      fCookies.delete(i)
+    else if path.startsWith(cookie.path) then begin
+      if value <> '' then
+        value := value + '; ';
+
+      value := value + cookie.toString;
+    end;
+  end;
+
+  if value <> '' then begin
+    result := copy(headers, 0, length(headers));
+    TNetHttpHeaders.putHeader(result, 'Cookie', value);
+  end;
 end;
 
 procedure TNetHttpTransport.validateSource(source: TStream);
@@ -272,12 +395,66 @@ function TNetHttpTransport.execute(
   out finishedAt: TDateTime
   ): IHttpResponse;
 var
+  current, target, location: string;
+  remaining: integer;
+  outgoing: TNameValueArray;
+begin
+  current := url;
+  remaining := fMaxRedirects;
+  outgoing := headers;
+
+  if (headerIndex(headers, 'Cookie') < 0) and (headerIndex(details.headers, 'Cookie') >= 0) then begin
+    outgoing := copy(headers, 0, length(headers));
+    TNetHttpHeaders.putHeader(outgoing, 'Cookie', details.headerValue('Cookie'));
+  end;
+
+  repeat
+    result := executeOnce(current, outgoing, source, details, timer, finishedAt, location);
+
+    if (remaining = 0) or (details.method <> 'GET') or assigned(source) then
+      exit;
+
+    case result.statusCode of
+      301, 302, 303, 307, 308:
+        target := TNetHttpUrl.redirectUrl(current, location);
+
+      else
+        exit;
+    end;
+
+    if (target = '') or (target = current) then
+      exit;
+
+    current := target;
+
+    TNetHttpUrl.splitRequestUrl(current, details.url, details.queryString);
+
+    outgoing := requestHeaders(current, headers);
+
+    details.headers := copy(outgoing, 0, length(outgoing));
+
+    dec(remaining);
+  until false;
+end;
+
+function TNetHttpTransport.executeOnce(
+  const url: string;
+  const headers: TNameValueArray;
+  source: TStream;
+  var details: THttpRequestInfo;
+  const timer: TStopwatch;
+  out finishedAt: TDateTime;
+  out location: string
+  ): IHttpResponse;
+var
   request: System.Net.HttpClient.IHttpRequest;
   response: System.Net.HttpClient.IHttpResponse;
   responseStream: TMemoryStream;
   code: integer;
 begin
+  location := '';
   responseStream := nil;
+
   try
     try
 
@@ -295,8 +472,7 @@ begin
         request.addHeader('Content-Type', details.contentType);
       end;
 
-      if not fClient.handleRedirects then
-        responseStream := TSingleRequestStream.Create;
+      responseStream := TSingleRequestStream.Create;
 
 {$IFDEF MSWINDOWS}
 
@@ -329,6 +505,13 @@ begin
 
     details.durationMs := timer.elapsedMilliseconds;
     finishedAt := now;
+
+    if fAllowCookies and assigned(response.cookies) then
+      storeCookies(TURI.Create(url), response.cookies.toArray);
+
+    if (fMaxRedirects > 0) and (response.statusCode div 100 = 3) then
+      location := response.headerValue['Location'];
+
     result := THttpResponse.newResponse(response, details, finishedAt, responseStream);
   finally
     response := nil;

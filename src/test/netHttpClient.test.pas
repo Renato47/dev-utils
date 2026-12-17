@@ -83,6 +83,7 @@ begin
   res.charSet := 'utf-8';
   res.customHeaders.values['X-Method'] := req.command;
   res.customHeaders.values['X-Auth'] := req.rawHeaders.values['Authorization'];
+  res.customHeaders.values['X-Cookie'] := req.rawHeaders.values['Cookie'];
   res.customHeaders.values['X-Key'] := req.rawHeaders.values['X-Key'];
   res.customHeaders.values['X-Type'] := req.rawHeaders.values['Content-Type'];
 
@@ -94,7 +95,16 @@ begin
   if req.document = '/slow' then
     TThread.sleep(6500);
 
-  if (req.document = '/redirect') or (req.document = '/permanent') then begin
+  if req.document = '/chain' then begin
+    res.responseNo := 302;
+    res.location := '/redirect';
+    res.customHeaders.add('Set-Cookie: test=abc; Path=/');
+  end
+  else if req.document = '/scope' then begin
+    res.customHeaders.add('Set-Cookie: scoped=yes; Path=/private');
+    res.contentText := 'ok';
+  end
+  else if (req.document = '/redirect') or (req.document = '/permanent') then begin
     if req.document = '/redirect' then
       res.responseNo := 302
     else
@@ -831,6 +841,62 @@ begin
   end;
 end;
 
+procedure testSession(api, other: TLocalApi);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+  before: integer;
+
+  function cookies(const path: string): string;
+  begin
+    result := client.get(api.url + path).responseDetails.headerValue('X-Cookie');
+  end;
+
+begin
+  client := THttpRequest.new;
+  client.get(api.url + '/invalid');
+  check(cookies('/plain') = '', 'cookies desativados por padrao');
+  client.allowCookies(true).get(api.url + '/invalid');
+  check(cookies('/plain') = 'test=abc', 'cookie da sessao');
+  client.setHeader('Cookie', 'manual=yes');
+  check(cookies('/plain') = 'manual=yes', 'cookie explicito');
+  client.clearCookies;
+  check(cookies('/plain') = '', 'limpeza da sessao');
+  client.get(api.url + '/scope');
+  check(cookies('/private/items') = 'scoped=yes', 'caminho do cookie');
+  check(cookies('/private2') = '', 'limite do caminho');
+  client.allowCookies(false).allowCookies(true);
+  check(cookies('/private/items') = '', 'desativar limpa a sessao');
+
+  client.get(api.url + '/invalid');
+  reply := client.get(other.url + '/plain');
+  check(reply.responseDetails.headerValue('X-Cookie') = '', 'isolamento por porta');
+  check(cookies('/plain') = '', 'troca de origem');
+
+  client.setCommonHeader('X-Target', api.url + '/plain');
+  check(client.get(api.url + '/redirect').statusCode = 302, 'redirect desativado sem base');
+  expectInvalid('limite de redirects',
+    procedure
+    begin
+      client.handleRedirects(true, 0);
+    end);
+  client.baseUrl(api.url).handleRedirects(true, 1);
+  reply := client.get('chain');
+  check(reply.statusCode = 302, 'limite de redirects');
+  client.clearCookies.handleRedirects(true);
+  reply := client.get('chain');
+  check((reply.data = '/plain') and (reply.requestDetails.url = api.url + '/plain')
+    and (reply.responseDetails.headerValue('X-Cookie') = 'test=abc'), 'redirect e cookies');
+  check(client.post('redirect', '{}').statusCode = 302, 'POST sem reenvio');
+  before := other.hits;
+  client.setCommonHeader('X-Target', other.url + '/blocked');
+  check(client.get('redirect').statusCode = 302, 'bloqueio entre origens');
+  reply := client.get('permanent');
+  check(((reply.statusCode = 308) or reply.hasError) and (other.hits = before), 'bloqueio 308');
+  client.handleRedirects(false).setCommonHeader('X-Target', api.url + '/plain');
+  check(client.get('redirect').statusCode = 302, 'desativar redirects');
+end;
+
 procedure testTimeout(const url: string);
 var
   client: IHttpClient;
@@ -898,6 +964,8 @@ begin
       writeln('HTTP monitor');
       testMonitor(api.url);
       testMonitorScope(api);
+      writeln('HTTP cookies and redirects');
+      testSession(api, other);
       writeln('HTTP timeout');
       flush(output);
       testTimeout(api.url);

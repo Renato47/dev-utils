@@ -12,6 +12,7 @@ type
 
     function resolvePath(const url: string): string;
   public
+    class function redirectUrl(const current, location: string): string; static;
     class procedure splitRequestUrl(const url: string; out requestUrl, queryString: string); static;
 
     procedure setBaseUrl(const value: string; out originChanged: boolean);
@@ -83,6 +84,55 @@ begin
   for c in value do
     if (c <= ' ') or (c = '\') or (c = #127) then
       raise EArgumentException.Create('Caractere invalido na URL');
+end;
+
+class function TNetHttpUrl.redirectUrl(const current, location: string): string;
+var
+  base: TURI;
+  i: integer;
+  target: string;
+begin
+  result := '';
+
+  if (location = '') or location.startsWith('//') or location.startsWith('#') then
+    exit;
+
+  try
+    validateUrlCharacters(location);
+
+    base := httpUri(current);
+    target := location.split(['#'])[0];
+
+    if target.startsWith('?') then
+      target := current.split(['?', '#'])[0] + target
+    else if not target.contains('://') then begin
+      if target.split(['/', '?'])[0].contains(':') then
+        exit;
+
+      if target.startsWith('/') then begin
+        i := current.indexOfAny(['/', '?', '#'], current.indexOf('://') + 3);
+
+        if i < 0 then
+          i := length(current);
+
+        target := current.substring(0, i) + target;
+      end
+      else
+        target := TURI.pathRelativeToAbs(target, base);
+    end;
+
+    if sameOrigin(base, httpUri(target)) then
+      result := target;
+  except
+    on EArgumentException do
+      exit;
+
+    on ENetException do
+      exit;
+
+    on EConvertError do
+      exit;
+  end;
 end;
 
 procedure TNetHttpUrl.setBaseUrl(const value: string; out originChanged: boolean);

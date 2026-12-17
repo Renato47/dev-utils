@@ -162,6 +162,10 @@ type
 
     function patch(url, rawText: string): IHttpResponse;
 
+    function allowCookies(enabled: boolean): IHttpClient;
+    function clearCookies: IHttpClient;
+    function handleRedirects(enabled: boolean; maxRedirects: integer = 5): IHttpClient;
+
     function connectionTimeout(milliseconds: integer): IHttpClient;
     function responseTimeout(milliseconds: integer): IHttpClient;
 
