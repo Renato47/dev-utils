@@ -1,0 +1,437 @@
+unit netHttpClient.test;
+
+interface
+
+procedure testNetHttpClient;
+
+implementation
+
+uses
+  System.SysUtils, System.Classes, System.IOUtils, System.SyncObjs,
+  IdHTTPServer, IdCustomHTTPServer, IdContext, uNetHttpClient;
+
+type
+  // Simulates a caller-owned stream failing while its original position is restored.
+  TFailingStream = class(TMemoryStream)
+    failRestore: boolean;
+    function Seek(const offset: int64; origin: TSeekOrigin): int64; override;
+  end;
+
+  TLocalApi = class
+  private
+    fServer: TIdHTTPServer;
+    fHits: integer;
+    procedure acceptAuth(context: TIdContext; const scheme, data: string;
+      var user, password: string; var handled: boolean);
+    procedure handle(context: TIdContext; req: TIdHTTPRequestInfo; res: TIdHTTPResponseInfo);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function url: string;
+    function hits: integer;
+  end;
+
+function TFailingStream.Seek(const offset: int64; origin: TSeekOrigin): int64;
+begin
+  if failRestore and (origin = soBeginning) and (offset = 13) then
+    raise EStreamError.Create('falha intencional ao restaurar o stream');
+  result := inherited Seek(offset, origin);
+end;
+
+constructor TLocalApi.Create;
+begin
+  inherited Create;
+  fServer := TIdHTTPServer.Create(nil);
+  with fServer.bindings.add do begin
+    ip := '127.0.0.1';
+    port := 0;
+  end;
+  fServer.onParseAuthentication := acceptAuth;
+  fServer.parseParams := false;
+  fServer.onCommandGet := handle;
+  fServer.onCommandOther := handle;
+  fServer.active := true;
+end;
+
+destructor TLocalApi.Destroy;
+begin
+  fServer.free;
+  inherited;
+end;
+
+function TLocalApi.url: string;
+begin
+  result := 'http://127.0.0.1:' + intToStr(fServer.bindings[0].port);
+end;
+
+function TLocalApi.hits: integer;
+begin
+  result := TInterlocked.CompareExchange(fHits, 0, 0);
+end;
+
+procedure TLocalApi.acceptAuth(context: TIdContext; const scheme, data: string;
+      var user, password: string; var handled: boolean);
+begin
+  // Accept arbitrary schemes so the tests can inspect the raw header.
+  handled := true;
+end;
+
+procedure TLocalApi.handle(context: TIdContext; req: TIdHTTPRequestInfo; res: TIdHTTPResponseInfo);
+begin
+  TInterlocked.Increment(fHits);
+  res.contentType := 'text/plain';
+  res.charSet := 'utf-8';
+  res.customHeaders.values['X-Method'] := req.command;
+  res.customHeaders.values['X-Auth'] := req.rawHeaders.values['Authorization'];
+  res.customHeaders.values['X-Key'] := req.rawHeaders.values['X-Key'];
+  res.customHeaders.values['X-Type'] := req.rawHeaders.values['Content-Type'];
+
+  if req.document = '/drop' then begin
+    context.connection.disconnect;
+    exit;
+  end;
+
+  if req.document = '/slow' then
+    TThread.sleep(6500);
+
+  if (req.document = '/redirect') or (req.document = '/permanent') then begin
+    if req.document = '/redirect' then
+      res.responseNo := 302
+    else
+      res.responseNo := 308;
+    res.location := req.rawHeaders.values['X-Target'];
+  end
+  else if req.document = '/invalid' then begin
+    res.responseNo := 422;
+    res.contentType := 'application/problem+json';
+    res.contentText := '{"error":1}';
+    res.customHeaders.add('Set-Cookie: test=abc; Path=/');
+  end
+  else if req.document = '/empty' then
+    res.responseNo := 204
+  else if req.document = '/html' then begin
+    res.contentType := 'text/html';
+    res.contentText := '<p>ok</p>';
+  end
+  else if req.document = '/echo' then begin
+    res.contentType := 'application/octet-stream';
+    if req.formParams <> '' then
+      res.contentStream := TStringStream.Create(req.formParams, TEncoding.ASCII)
+    else
+      res.contentStream := TMemoryStream.Create;
+    if assigned(req.postStream) then
+      res.contentStream.copyFrom(req.postStream, 0);
+    res.contentStream.position := 0;
+  end
+  else begin
+    res.contentText := req.document;
+    if req.queryParams <> '' then
+      res.contentText := res.contentText + '?' + req.queryParams;
+  end;
+end;
+
+procedure check(condition: boolean; const description: string);
+begin
+  if not condition then
+    raise Exception.Create('HTTP: ' + description);
+end;
+
+procedure testHeaders(const url: string);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+begin
+  client := THttpRequest.new.baseUrl(url).bearerAuthentication('first')
+    .bearerAuthentication('second').apiKey('X-Key', 'common');
+  reply := client.setHeader('x-key', 'old').setHeader('X-KEY', 'once').get('headers');
+  check(reply.responseDetails.headerValue('x-auth') = 'Bearer second', 'renovacao do token');
+  check(reply.responseDetails.headerValue('X-Key') = 'once', 'prioridade do header temporario');
+  check(length(reply.requestDetails.headers) = 2, 'headers duplicados');
+
+  reply := client.basicAuthentication('user', 'pass', false).get('headers');
+  check(reply.responseDetails.headerValue('X-Auth') = 'Basic dXNlcjpwYXNz', 'Basic');
+  check(reply.responseDetails.headerValue('X-Key') = 'common', 'restauracao do header comum');
+  reply := client.removeCommonHeader('x-key').get('headers');
+  check(reply.responseDetails.headerValue('X-Auth') = 'Bearer second', 'Basic temporario');
+  check(reply.responseDetails.headerValue('X-Key') = '', 'remocao do header comum');
+
+  reply := client.clearCommonHeaders.setHeader('X-Key', 'once').removeHeader('X-KEY').get('headers');
+  check(length(reply.requestDetails.headers) = 0, 'limpeza dos headers');
+end;
+
+procedure testUrls(api, other: TLocalApi);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+  params: IQueryParams;
+begin
+  client := THttpRequest.new.baseUrl(api.url + '/v1///').bearerAuthentication('sample');
+  params := TQueryParams.new.add('q', 'a b&+' + #$00E7);
+  reply := client.get('/items?page=2#fragment', params);
+  check(reply.data = '/v1/items?page=2&q=a%20b%26%2B%C3%A7', 'query recebida: ' + reply.data);
+  check(reply.requestDetails.url = api.url + reply.data, 'URL resolvida');
+  check(client.get('items').data = '/v1/items', 'caminho relativo');
+  check(client.get(api.url + '/items').data = '/items', 'URL absoluta da mesma origem');
+  try
+    client.get(other.url + '/blocked');
+    check(false, 'origem diferente deveria ser recusada');
+  except
+    on EArgumentException do ;
+  end;
+
+  reply := client.baseUrl(api.url).setHeader('X-Target', other.url + '/blocked').get('redirect');
+  check((reply.statusCode = 302) and (other.hits = 0), 'redirecionamento automatico');
+  reply := client.setHeader('X-Target', other.url + '/blocked').get('permanent');
+  check(((reply.statusCode = 308) or reply.hasError) and (other.hits = 0), 'reenvio HTTP 308');
+  reply := client.baseUrl(other.url).get('headers');
+  check((other.hits = 1) and (reply.responseDetails.headerValue('X-Auth') = ''), 'troca de origem');
+  check(client.baseUrl('').get(api.url + '/items').data = '/items', 'remocao da URL base');
+end;
+
+function readBytes(const reply: IHttpResponse): TBytes;
+var
+  buffer: TBytesStream;
+begin
+  buffer := TBytesStream.Create;
+  try
+    reply.saveToStream(buffer);
+    result := copy(buffer.bytes, 0, buffer.size);
+  finally
+    buffer.free;
+  end;
+end;
+
+procedure testBodies(const url: string);
+var
+  client: IHttpClient;
+
+  procedure verify(const reply: IHttpResponse; const method, body, mediaType: string);
+  begin
+    check(reply.success and (reply.responseDetails.headerValue('X-Method') = method), method + ' verbo');
+    check(reply.responseDetails.headerValue('X-Type') = mediaType, method + ' tipo');
+    check(reply.requestDetails.body = body, method + ' diagnostico');
+    check(TEncoding.UTF8.getString(readBytes(reply)) = body, method + ' corpo recebido');
+  end;
+
+const
+  json = '{"nome":"a'#$00E7'ao"}';
+  form = 'application/x-www-form-urlencoded';
+begin
+  client := THttpRequest.new.baseUrl(url);
+  verify(client.post('echo', json), 'POST', json, 'application/json');
+  verify(client.put('echo', json), 'PUT', json, 'application/json');
+  verify(client.patch('echo', json), 'PATCH', json, 'application/json');
+  verify(client.delete('echo', json), 'DELETE', json, 'application/json');
+  verify(client.post('echo', TQueryParams.new.add('q', 'a b&+')), 'POST', 'q=a+b%26%2B', form);
+  verify(client.put('echo', 'q', 'a=b'), 'PUT', 'q=a%3Db', form);
+end;
+
+procedure testResponses(const url: string);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+  info: THttpResponseInfo;
+begin
+  client := THttpRequest.new.baseUrl(url);
+  reply := client.get('invalid');
+  info := reply.responseDetails;
+  check((info.statusCode = 422) and info.httpError and not info.success and not info.hasError, 'HTTP 422');
+  check(info.isJson and info.isText and (info.body = '{"error":1}'), 'problem+json');
+  check((info.contentLength = 11) and (info.declaredContentLength = 11), 'tamanho da resposta');
+  check((length(info.cookies) = 1) and (info.cookies[0].value = 'abc'), 'cookie');
+  info.cookies[0].value := 'changed';
+  info.headers[0].value := 'changed';
+  check((reply.responseDetails.cookies[0].value = 'abc') and
+    (reply.responseDetails.headers[0].value <> 'changed'), 'copia independente da resposta');
+  reply := client.delete('empty');
+  check((reply.statusCode = 204) and reply.success and not reply.hasContent, 'DELETE sem corpo');
+  reply := client.get('html');
+  check(reply.isText and not reply.isJson and (reply.data = '<p>ok</p>'), 'HTML');
+  check(client.get('plain').data = '/plain', 'texto simples');
+end;
+
+procedure testFiles(const url: string);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+  source: TMemoryStream;
+  fileName: string;
+  payload, saved: TBytes;
+  i: integer;
+
+  procedure verify(const response: IHttpResponse; const name: string);
+  var
+    received: TBytes;
+  begin
+    check(response.success and not response.isText and (response.data = ''), name + ' resposta binaria');
+    received := readBytes(response);
+    check((length(received) = length(payload)) and
+      compareMem(@received[0], @payload[0], length(payload)), name + ' bytes');
+    check(response.requestDetails.contentLength = length(payload), name + ' tamanho');
+  end;
+
+begin
+  client := THttpRequest.new.baseUrl(url);
+  setLength(payload, 131097);
+  for i := 0 to high(payload) do
+    payload[i] := i mod 256;
+
+  fileName := TPath.getTempFileName;
+  try
+    TFile.writeAllBytes(fileName, payload);
+    source := TMemoryStream.Create;
+    try
+      source.loadFromFile(fileName);
+      source.position := 17;
+      verify(client.postStream('echo', source), 'postStream');
+      check(source.position = 17, 'posicao apos POST');
+      verify(client.putStream('echo', source, 'image/png'), 'putStream');
+      check(source.position = 17, 'posicao apos PUT');
+      reply := client.postStream('drop', source);
+      check(reply.hasError and (source.position = 17), 'posicao apos falha');
+    finally
+      source.free;
+    end;
+
+    verify(client.postFile('echo', fileName), 'postFile');
+    reply := client.putFile('echo', fileName);
+    verify(reply, 'putFile');
+    check(reply.requestDetails.fileName = extractFileName(fileName), 'nome sem diretorio');
+    reply.saveFile(fileName);
+    saved := TFile.readAllBytes(fileName);
+    check((length(saved) = length(payload)) and compareMem(@saved[0], @payload[0], length(payload)), 'saveFile');
+
+    reply := client.post('echo', TFormData.new.addField('id', '42').addFile('file', fileName));
+    check(reply.success and (reply.contentLength > length(payload)), 'multipart recebido');
+    check(reply.responseDetails.headerValue('X-Type').contains('boundary='), 'multipart boundary');
+    check((length(reply.requestDetails.fields) = 2) and
+      (reply.requestDetails.fields[1].value = extractFileName(fileName)), 'campos multipart');
+  finally
+    TFile.delete(fileName);
+  end;
+end;
+
+procedure testMonitor(const url: string);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+  first, last: THttpMonitorEvent;
+  count, previousId: integer;
+  broken: TFailingStream;
+
+  procedure verifyPair(kind: THttpMonitorKind);
+  begin
+    check((count = 2) and (first.kind = hmStarted) and (last.kind = kind), 'ordem dos eventos');
+    check((first.requestId = last.requestId) and (first.requestId <> previousId), 'id dos eventos');
+    check(last.response.durationMs = last.request.durationMs, 'duracao dos eventos');
+    previousId := last.requestId;
+    count := 0;
+  end;
+
+begin
+  count := 0;
+  previousId := 0;
+  client := THttpRequest.new.baseUrl(url).onMonitor(
+    procedure(const event: THttpMonitorEvent)
+    begin
+      inc(count);
+      if count = 1 then
+        first := event
+      else
+        last := event;
+    end);
+
+  reply := client.setHeader('X-Key', 'sample').post('invalid', '{}');
+  verifyPair(hmHttpError);
+  check((last.response.statusCode = 422) and (last.response.body = reply.data), 'evento HTTP 422');
+  check((first.request.body = '{}') and (first.request.headerValue('x-key') = 'sample'), 'evento inicial');
+  first.request.headers[0].value := 'changed';
+  check(reply.requestDetails.headerValue('X-Key') = 'sample', 'copia independente da requisicao');
+
+  reply := client.get('drop');
+  verifyPair(hmTransportError);
+  check(reply.hasError and not reply.hasResponse and (reply.statusCode = 0), 'queda de conexao');
+  check(last.response.hasError and (last.response.errorType = reply.errorType), 'evento de falha');
+  reply := client.get('plain');
+  verifyPair(hmCompleted);
+  check(reply.success and last.response.success, 'recuperacao apos falha');
+
+  broken := TFailingStream.Create;
+  try
+    broken.size := 32;
+    fillChar(broken.memory^, 32, 0);
+    broken.position := 13;
+    broken.failRestore := true;
+    try
+      client.postStream('echo', broken);
+      check(false, 'excecao do stream deveria ser propagada');
+    except
+      on EStreamError do ;
+    end;
+    verifyPair(hmException);
+    check(last.response.exceptionClass = 'EStreamError', 'classe da excecao');
+  finally
+    broken.free;
+  end;
+
+  client.onMonitor(
+    procedure(const event: THttpMonitorEvent)
+    begin
+      inc(count);
+      raise Exception.Create('falha intencional no callback');
+    end);
+  check(client.get('plain').success and (count = 2), 'isolamento do callback');
+  client.onMonitor(nil);
+  check(client.get('plain').success and (count = 2), 'desativacao do callback');
+end;
+
+procedure testTimeout(const url: string);
+var
+  client: IHttpClient;
+  reply: IHttpResponse;
+begin
+  client := THttpRequest.new.baseUrl(url);
+  try
+    client.connectionTimeout(0);
+    check(false, 'timeout de conexao invalido');
+  except
+    on EArgumentOutOfRangeException do ;
+  end;
+  // WinHTTP may check response deadlines in multi-second intervals.
+  // Exercise classification with a long delay, not a wall-clock precision assertion.
+  reply := client.responseTimeout(200).post('slow', '{}');
+  check(reply.hasError and not reply.hasResponse and (reply.errorType = heTimeout),
+    'timeout de resposta, tipo ' + intToStr(ord(reply.errorType)) + ', codigo ' + intToStr(reply.errorCode));
+end;
+
+procedure testNetHttpClient;
+var
+  api, other: TLocalApi;
+begin
+  api := TLocalApi.Create;
+  try
+    other := TLocalApi.Create;
+    try
+      writeln('HTTP headers');
+      testHeaders(api.url);
+      writeln('HTTP URLs');
+      testUrls(api, other);
+      writeln('HTTP bodies');
+      testBodies(api.url);
+      writeln('HTTP responses');
+      testResponses(api.url);
+      writeln('HTTP files');
+      testFiles(api.url);
+      writeln('HTTP monitor');
+      testMonitor(api.url);
+      writeln('HTTP timeout');
+      testTimeout(api.url);
+    finally
+      other.free;
+    end;
+  finally
+    api.free;
+  end;
+end;
+
+end.

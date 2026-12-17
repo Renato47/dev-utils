@@ -5,26 +5,43 @@ program devTests;
 
 uses
   System.SysUtils,
+  netHttpClient.test in 'netHttpClient.test.pas',
   FileInfo in '..\FileInfo.pas',
   PathUtils in '..\PathUtils.pas',
   RarUtils in '..\RarUtils.pas',
   uIniFiles in '..\uIniFiles.pas',
   JsonUtils in '..\JsonUtils.pas',
   JsonUtils.test in 'JsonUtils.test.pas',
-  uNetHttpClient in '..\uNetHttpClient.pas';
+  netHttpClient in '..\netHttpClient.pas';
 
 begin
   System.ReportMemoryLeaksOnShutdown := True; //report mostra no terminal quando está fechando.
 
   try
-    Writeln('App tests');
+    writeln('App tests');
 
-    TestarJsonUtils;
+    if (paramCount > 1)
+      or ((paramCount = 1)
+        and not sameText(paramStr(1), '--http')
+        and not sameText(paramStr(1), '--json')
+      )
+    then
+      raise Exception.Create('Uso: devTests [--http | --json]');
+
+    if not sameText(paramStr(1), '--http') then
+      TestarJsonUtils;
+
+    if not sameText(paramStr(1), '--json') then
+      testNetHttpClient;
+
+    writeln('OK');
   except
-    on E: Exception do
-      Writeln(E.ClassName, ': ', E.Message);
+    on e: Exception do begin
+      writeln(e.className, ': ', e.message);
+      exitCode := 1;
+    end;
   end;
 
-  Readln;
+  readLn;
 
 end.
