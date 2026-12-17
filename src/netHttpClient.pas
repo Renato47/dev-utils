@@ -10,7 +10,8 @@ uses
   System.Classes,
   netHttpTypes,
   netHttpParams,
-  netHttpHeaders;
+  netHttpHeaders,
+  netHttpUrl;
 
 type
   TKeyValuePair = netHttpTypes.TKeyValuePair;
@@ -108,12 +109,10 @@ type
     fMonitor: THttpMonitorHandler;
     fNotifying: boolean;
 
-    fBaseUrl: string;
+    fUrl: TNetHttpUrl;
     fRequest: THttpClient;
 
     fHeaders: TNetHttpHeaders;
-
-    function resolveUrl(const url: string): string;
 
     function sendFile(kind: TRequestKind; const url, filePath, contentType: string): IHttpResponse;
 
@@ -314,124 +313,18 @@ begin
   result := self;
 end;
 
-function httpUri(const value: string): TURI;
-var
-  authority, port: string;
-  i, portNumber: integer;
-  digit: char;
-begin
-  if not(value.startsWith('http://', true) or value.startsWith('https://', true))
-    or value.contains('\')
-  then
-    raise EArgumentException.Create('URL HTTP invalida');
-
-  authority := copy(value, pos('://', value) + 3, maxInt);
-
-  i := 1;
-  while (i <= length(authority)) and not charInSet(authority[i], ['/', '?', '#']) do
-    inc(i);
-
-  setLength(authority, i - 1);
-
-  if (authority = '') or authority.contains('@') or authority.contains('%') then
-    raise EArgumentException.Create('Host HTTP invalido');
-
-  i := authority.lastIndexOf(':');
-
-  if i > authority.lastIndexOf(']') then begin
-    port := authority.substring(i + 1);
-
-    for digit in port do
-      if not charInSet(digit, ['0' .. '9']) then
-        raise EArgumentException.Create('Porta HTTP invalida');
-
-    if (i = 0)
-      or (port = '')
-      or not tryStrToInt(port, portNumber)
-      or (portNumber < 1)
-      or (portNumber > 65535)
-    then
-      raise EArgumentException.Create('Porta HTTP invalida');
-  end;
-
-  result := TURI.Create(value);
-
-  if result.host = '' then
-    raise EArgumentException.Create('Host HTTP invalido');
-end;
-
-function sameOrigin(const a, b: TURI): boolean;
-begin
-  result := sameText(a.scheme, b.scheme) and sameText(a.host, b.host) and (a.port = b.port);
-end;
-
-procedure validateUrlCharacters(const value: string);
-var
-  c: char;
-begin
-  for c in value do
-    if (c <= ' ') or (c = '\') or (c = #127) then
-      raise EArgumentException.Create('Caractere invalido na URL');
-end;
-
 function THttpRequest.baseUrl(const value: string): IHttpClient;
 var
-  normalized: string;
-  uri: TURI;
+  originChanged: boolean;
 begin
-  normalized := value.trim;
-
-  if normalized <> '' then begin
-    validateUrlCharacters(normalized);
-
-    if normalized.contains('?') or normalized.contains('#') then
-      raise EArgumentException.Create('URL base nao aceita parametros ou fragmentos');
-
-    uri := httpUri(normalized);
-    normalized := normalized.trimRight(['/']);
-  end;
-
-  if (fBaseUrl <> '') and ((normalized = '') or not sameOrigin(TURI.Create(fBaseUrl), uri)) then begin
+  fUrl.setBaseUrl(value, originChanged);
+  if originChanged then begin
     fHeaders.clearHeaders;
     fHeaders.clearCommonHeaders;
   end;
 
-  fBaseUrl := normalized;
-  fRequest.handleRedirects := fBaseUrl = '';
+  fRequest.handleRedirects := not fUrl.hasBaseUrl;
   result := self;
-end;
-
-function THttpRequest.resolveUrl(const url: string): string;
-var
-  i: integer;
-begin
-  if fBaseUrl = '' then
-    exit(url);
-
-  validateUrlCharacters(url);
-
-  if url.startsWith('//') then
-    raise EArgumentException.Create('URL sem protocolo nao permitida');
-
-  for i := 1 to length(url) do
-    case url[i] of
-      '/', '?', '#': break;
-
-      ':':
-        begin
-          if not sameOrigin(TURI.Create(fBaseUrl), httpUri(url)) then
-            raise EArgumentException.Create('URL fora da origem configurada');
-
-          exit(url);
-        end;
-    end;
-
-  result := fBaseUrl;
-
-  if (url <> '') and not charInSet(url[1], ['/', '?', '#']) then
-    result := result + '/';
-
-  result := result + url;
 end;
 
 //Seattle can follow HTTP 308 despite HandleRedirects=False. The RTL resets
@@ -497,39 +390,6 @@ end;
 class function THttpRequest.New: IHttpClient;
 begin
   result := THttpRequest.Create;
-end;
-
-function appendQuery(const url: string; const params: IQueryParams): string;
-var
-  query, fragment: string;
-  index: integer;
-begin
-  result := url;
-
-  if not assigned(params) then
-    exit;
-
-  query := params.getContent;
-
-  if query = '' then
-    exit;
-
-  query := query.replace('+', '%20').replace('*', '%2A').replace('%7E', '~');
-
-  index := pos('#', url);
-  if index > 0 then begin
-    fragment := copy(url, index, maxInt);
-    result := copy(url, 1, index - 1);
-  end;
-
-  index := pos('?', result);
-
-  if index = 0 then
-    result := result + '?'
-  else if (index < length(result)) and not result.endsWith('&') then
-    result := result + '&';
-
-  result := result + query + fragment;
 end;
 
 function classifyTransportError(const err: Exception; code: integer): THttpErrorType;
@@ -625,35 +485,6 @@ begin
   result := self;
 end;
 
-function monitorOrigin(const url: string): string;
-var
-  uri: TURI;
-  ch: char;
-begin
-  result := '';
-
-  try
-    uri := TURI.Create(url);
-
-    if (uri.host = '') or not(sameText(uri.scheme, 'http') or sameText(uri.scheme, 'https')) then
-      exit;
-
-    for ch in uri.host do
-      if not charInSet(ch, ['a' .. 'z', 'A' .. 'Z', '0' .. '9', '.', '-', ':', '[', ']']) then
-        exit;
-
-    result := uri.scheme + '://' + uri.host;
-
-    if ((uri.port <> 80) or not sameText(uri.scheme, 'http'))
-      and ((uri.port <> 443) or not sameText(uri.scheme, 'https'))
-    then
-      result := result + ':' + intToStr(uri.port);
-  except
-    on Exception do
-      result := '';
-  end;
-end;
-
 function THttpRequest.executeRequest(
   kind: TRequestKind;
   const url: string;
@@ -675,7 +506,7 @@ var
   multipart: TMultipartFormData;
   code: integer;
   response: System.Net.HttpClient.IHttpResponse;
-  content, resolvedUrl, requestUrl: string;
+  content, requestUrl: string;
   responseStream: TSingleRequestStream;
   wrapper: THttpResponse;
   details: THttpRequestInfo;
@@ -752,21 +583,11 @@ var
 
   procedure captureRequest;
   var
-    separator, i: integer;
+    i: integer;
   begin
     details := default (THttpRequestInfo);
     details.method := methods[kind];
-    details.url := requestUrl;
-
-    separator := pos('#', details.url);
-
-    if separator > 0 then
-      setLength(details.url, separator - 1);
-
-    separator := pos('?', details.url);
-
-    if separator > 0 then
-      details.queryString := copy(details.url, separator + 1, maxInt);
+    TNetHttpUrl.splitRequestUrl(requestUrl, details.url, details.queryString);
 
     details.headers := copy(headers, 0, length(headers));
     details.body := content;
@@ -850,11 +671,10 @@ var
 
       end;
 
-      resolvedUrl := resolveUrl(url);
-      requestUrl := resolvedUrl;
-
       if kind = rkGet then
-        requestUrl := appendQuery(resolvedUrl, queryParams);
+        requestUrl := fUrl.resolve(url, queryParams)
+      else
+        requestUrl := fUrl.resolve(url);
 
       case kind of
         rkPostForm: content := queryParams.getContent;
@@ -906,7 +726,7 @@ var
 
 {$ENDIF}
 
-        if fBaseUrl <> '' then
+        if fUrl.hasBaseUrl then
           responseStream := TSingleRequestStream.Create;
 
         response := fRequest.execute(request, responseStream, headers);

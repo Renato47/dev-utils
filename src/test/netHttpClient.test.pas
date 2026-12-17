@@ -8,7 +8,7 @@ implementation
 
 uses
   System.SysUtils, System.Classes, System.IOUtils, System.SyncObjs,
-  IdHTTPServer, IdCustomHTTPServer, IdContext, netHttpClient;
+  IdHTTPServer, IdCustomHTTPServer, IdContext, netHttpUrl, netHttpClient;
 
 type
   // Simulates a caller-owned stream failing while its original position is restored.
@@ -193,6 +193,72 @@ begin
     'boundary do multipart sobre o tipo comum');
   reply := client.post('echo', 'text');
   check(reply.responseDetails.headerValue('X-Type') = 'text/plain', 'tipo comum preservado apos multipart');
+end;
+
+procedure testUrlRules;
+var
+  urls: TNetHttpUrl;
+  changed: boolean;
+  target, query, resolved: string;
+  params: IQueryParams;
+
+  procedure rejectBase(const value: string);
+  begin
+    try
+      urls.setBaseUrl(value, changed);
+      check(false, 'base invalida aceita: ' + value);
+    except
+      on EArgumentException do ;
+    end;
+    check(urls.resolve('items') = 'https://example.test/v1/items', 'base anterior preservada');
+  end;
+
+  procedure rejectTarget(const value: string);
+  begin
+    try
+      urls.resolve(value);
+      check(false, 'destino invalido aceito: ' + value);
+    except
+      on EArgumentException do ;
+    end;
+  end;
+
+begin
+  urls := default(TNetHttpUrl);
+  check(not urls.hasBaseUrl, 'sem URL base');
+  urls.setBaseUrl(' https://example.test/v1/// ', changed);
+  check(urls.hasBaseUrl and not changed, 'primeira URL base');
+  check(urls.resolve('') = 'https://example.test/v1', 'caminho vazio');
+  check(urls.resolve('?page=1') = 'https://example.test/v1?page=1', 'somente query');
+  check(urls.resolve('items?to=https://example.test') = 'https://example.test/v1/items?to=https://example.test',
+    'URL como valor de parametro');
+
+  rejectBase('ftp://example.test');
+  rejectBase('https://user@example.test');
+  rejectBase('https://example.test:65536');
+  rejectBase('https://example.test/?x=1');
+  rejectBase('https://example.test/#part');
+  rejectTarget('//other.test/path');
+  rejectTarget('http://example.test');
+  rejectTarget('https://example.test:8443/path');
+  rejectTarget('items\path');
+  rejectTarget('items' + #13 + #10);
+
+  params := TQueryParams.new.add('q', 'a b+*~');
+  resolved := urls.resolve('/items?x=1&#part', params);
+  check(resolved = 'https://example.test/v1/items?x=1&q=a%20b%2B%2A~#part', 'query antes do fragmento');
+  TNetHttpUrl.splitRequestUrl(resolved, target, query);
+  check((query = 'x=1&q=a%20b%2B%2A~') and (target = 'https://example.test/v1/items?' + query),
+    'diagnostico sem fragmento');
+  TNetHttpUrl.splitRequestUrl('https://example.test/#part?x', target, query);
+  check((query = '') and (target = 'https://example.test/'), 'fragmento sem query');
+
+  urls.setBaseUrl('https://EXAMPLE.test/v2', changed);
+  check(not changed, 'mesma origem');
+  urls.setBaseUrl('https://other.test', changed);
+  check(changed, 'mudanca de origem');
+  urls.setBaseUrl('', changed);
+  check(changed and not urls.hasBaseUrl, 'limpeza da origem');
 end;
 
 procedure testUrls(api, other: TLocalApi);
@@ -452,6 +518,7 @@ begin
       testHeaders(api.url);
       testHeaderScope(api.url);
       writeln('HTTP URLs');
+      testUrlRules;
       testUrls(api, other);
       writeln('HTTP bodies');
       testBodies(api.url);
