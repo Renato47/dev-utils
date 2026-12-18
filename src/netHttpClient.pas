@@ -126,6 +126,7 @@ type
 
     function basicAuthentication(const username, password: string; common: boolean): IHttpClient;
     function bearerAuthentication(const token: string; common: boolean = true): IHttpClient;
+    function jwtAuthentication(const token: string; common: boolean = true): IHttpClient;
     function apiKey(const headerName, value: string; common: boolean = true): IHttpClient;
 
     function delete(url: string): IHttpResponse; overload;
@@ -229,6 +230,12 @@ end;
 function THttpRequest.handleRedirects(enabled: boolean; maxRedirects: integer): IHttpClient;
 begin
   fTransport.setHandleRedirects(enabled, maxRedirects);
+  result := self;
+end;
+
+function THttpRequest.jwtAuthentication(const token: string; common: boolean): IHttpClient;
+begin
+  fHeaders.jwtAuthentication(token, common);
   result := self;
 end;
 

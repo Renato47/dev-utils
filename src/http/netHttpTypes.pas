@@ -141,6 +141,7 @@ type
 
     function basicAuthentication(const username, password: string; common: boolean): IHttpClient;
     function bearerAuthentication(const token: string; common: boolean = true): IHttpClient;
+    function jwtAuthentication(const token: string; common: boolean = true): IHttpClient;
     function apiKey(const headerName, value: string; common: boolean = true): IHttpClient;
 
     function delete(url: string): IHttpResponse; overload;

@@ -26,6 +26,7 @@ type
 
     procedure basicAuthentication(const username, password: string; common: boolean);
     procedure bearerAuthentication(const token: string; common: boolean);
+    procedure jwtAuthentication(const token: string; common: boolean);
     procedure apiKey(const headerName, value: string; common: boolean);
 
     function build(const defaultContentType: string = ''): TNameValueArray;
@@ -183,6 +184,12 @@ begin
   for ch in value do
     if (ord(ch) < 32) or (ord(ch) = 127) then
       raise EArgumentException.Create('Caractere de controle na credencial HTTP.');
+end;
+
+procedure TNetHttpHeaders.jwtAuthentication(const token: string; common: boolean);
+begin
+  validateCredential(token);
+  setCredential('Authorization', 'jwt ' + token.trim, common);
 end;
 
 procedure TNetHttpHeaders.bearerAuthentication(const token: string; common: boolean);
